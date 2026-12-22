@@ -86,8 +86,7 @@ struct Cli {
     /// Device name, description substring or PCI address. Use auto to clear a saved selector.
     #[arg(long, global = true)]
     device: Option<String>,
-    /// Override the HTTP port (Kirika default 8765).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help = format!("Override the HTTP port (Kirika default {})", protocol::DEFAULT_PORT))]
     port: Option<u16>,
     /// HTTP destination. Overrides KIRIKA_SERVER and the saved client address.
     #[arg(long, global = true, value_name = "HOST[:PORT] or URL")]
@@ -106,6 +105,9 @@ struct Cli {
 enum Action {
     /// Install this binary, configure storage and prepare optional components.
     Setup(setup::Options),
+    /// Write a completion script for this build.
+    #[command(hide = true)]
+    Completions { shell: clap_complete::Shell },
     /// Print the resolved installation and storage locations.
     Paths {
         #[arg(long)]
@@ -450,6 +452,10 @@ async fn run(cli: Cli) -> Result<()> {
     };
     match cli.command {
         Action::Setup(_) => setup::run(cli).await,
+        Action::Completions { shell } => {
+            setup::completions::print(shell);
+            Ok(())
+        }
         Action::Paths { json } => setup::show(json),
         Action::Uninstall(opts) => setup::remove(opts),
         Action::Repair => setup::repair().await,

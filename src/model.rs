@@ -3,6 +3,25 @@ pub const HIGGS_FILE: &str = "higgs-audio-v3-tts-4b-q8_0.gguf";
 pub const MULTILINGUAL_FILE: &str = "kokoro-82m-multilingual-q8_0.gguf";
 pub const KOKORO_FILE: &str = "kokoro-82m-q8_0.gguf";
 
+// Both builds read installation records, including the saved model family.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    #[default]
+    Higgs,
+    Kokoro,
+}
+
 #[cfg(feature = "server")]
 pub use catalog::*;
 
@@ -10,18 +29,7 @@ pub use catalog::*;
 mod catalog {
     use super::*;
     use anyhow::{Result, bail, ensure};
-    use serde::{Deserialize, Serialize};
     use std::{fs::File, io::Read, path::Path};
-
-    #[derive(
-        Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize,
-    )]
-    #[serde(rename_all = "lowercase")]
-    pub enum Family {
-        #[default]
-        Higgs,
-        Kokoro,
-    }
 
     #[derive(Clone, Copy)]
     pub struct Model {

@@ -8,16 +8,12 @@ use std::{
 
 fn local(root: &Path) -> Command {
     let mut cmd = kirika(root);
-    cmd.env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_RUNTIME_DIR", root.join("runtime"))
-        .env(
-            "PIPEWIRE_RUNTIME_DIR",
-            env::var_os("PIPEWIRE_RUNTIME_DIR")
-                .or_else(|| env::var_os("XDG_RUNTIME_DIR"))
-                .expect("desktop session"),
-        );
+    cmd.env("XDG_RUNTIME_DIR", root.join("runtime")).env(
+        "PIPEWIRE_RUNTIME_DIR",
+        env::var_os("PIPEWIRE_RUNTIME_DIR")
+            .or_else(|| env::var_os("XDG_RUNTIME_DIR"))
+            .expect("desktop session"),
+    );
     cmd
 }
 

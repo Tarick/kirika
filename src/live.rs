@@ -27,7 +27,7 @@ pub struct Live {
     runtime: Runtime,
     worker: Option<Worker>,
     cache: Option<Cache>,
-    audio_ready: bool,
+    audio_ready: Option<bool>,
     idle: bool,
     headless: bool,
     isolated: Option<PathBuf>,
@@ -52,7 +52,7 @@ impl Live {
             runtime,
             worker: None,
             cache: None,
-            audio_ready: false,
+            audio_ready: None,
             idle: false,
             headless,
             isolated,
@@ -92,7 +92,7 @@ impl Live {
             },
             audio: if self.headless {
                 "disabled"
-            } else if self.audio_ready {
+            } else if self.audio_ready == Some(true) {
                 "ready"
             } else {
                 "unavailable"
@@ -122,15 +122,20 @@ impl Live {
             return;
         }
         let Some(cache) = &self.cache else { return };
-        match playback::check(self.isolated.is_some(), cache.sample()).await {
-            Ok(()) => {
-                self.audio_ready = true;
-                eprintln!("PipeWire playback ready");
-            }
-            Err(_) => {
-                self.audio_ready = false;
-                eprintln!("PipeWire output unavailable, waiting for recovery");
-            }
+        let ready = playback::check(self.isolated.is_some(), cache.sample())
+            .await
+            .is_ok();
+        self.set_audio_ready(ready);
+    }
+
+    fn set_audio_ready(&mut self, ready: bool) {
+        if self.audio_ready.replace(ready) == Some(ready) {
+            return;
+        }
+        if ready {
+            eprintln!("PipeWire playback ready");
+        } else {
+            eprintln!("PipeWire output unavailable, waiting for recovery");
         }
     }
 
@@ -154,8 +159,11 @@ impl Live {
         if self.worker.as_mut().is_some_and(|worker| !worker.alive()) {
             self.shutdown().await;
         }
-        if self.audio_ready && self.isolated.is_none() && !playback::sink_present().await {
-            self.audio_ready = false;
+        if self.audio_ready == Some(true)
+            && self.isolated.is_none()
+            && !playback::sink_present().await
+        {
+            self.set_audio_ready(false);
         }
     }
 
@@ -168,7 +176,7 @@ impl Live {
                 return;
             }
         }
-        if !self.audio_ready {
+        if self.audio_ready != Some(true) {
             self.check_output().await;
         }
     }
@@ -241,7 +249,7 @@ impl Live {
             }
         }
         if !playback_ok {
-            self.audio_ready = false;
+            self.set_audio_ready(false);
             progress.status(self.status());
         }
         progress.update(|job| job.synthesis_ms = Some(timing.synthesis));

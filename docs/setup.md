@@ -47,7 +47,7 @@ kirika speak --http "Installation completed."
 
 ### Shell completions
 
-Desktop and client setup generate Bash and Zsh completions for the installed binary. Setup uses `$XDG_DATA_HOME` (default `~/.local/share`) even with a custom `--home`. It leaves shell startup files alone. Run `kirika repair` to restore missing scripts.
+Desktop and client setup generate Bash and Zsh completions for the installed binary. Setup uses `$XDG_DATA_HOME` (default `~/.local/share`) even with a custom `--home`. It leaves shell startup files alone. Run `kirika repair` to restore missing scripts using the installed binary’s commands. A custom home remembers the original script locations even if `$XDG_DATA_HOME` changes.
 
 - **Bash** loads `bash-completion/completions/kirika` automatically when `bash-completion` is enabled. Otherwise run `source "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/kirika"` in the current shell.
 - **Zsh** looks for `_kirika` on `fpath`. If needed, add the following line to `~/.zshrc` before `compinit` or your shell framework starts.
@@ -161,6 +161,7 @@ The installed executable discovers its custom home when invoked through a shortc
 | `~/.local/share/kirika/voices/<name>/` | Matching `reference.wav` and `reference.txt` for each voice |
 | `~/.cache/kirika/errors/` | Spoken prompts keyed by model identity, reference or preset, and prompt set |
 | `~/.local/state/kirika/errors.log` | Redacted diagnostics, also written to stderr. One previous file is retained at 1 MiB. |
+| `~/.local/state/kirika/service.log` | On-demand service output. Kirika checks the size at startup and every 30 seconds. At 1 MiB or more it saves the last 1 MiB as `service.log.1` and clears the current log. |
 
 The corresponding XDG variables are `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`. Keep credentials, recordings and transcripts outside version control.
 

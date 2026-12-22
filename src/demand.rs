@@ -1,19 +1,22 @@
 //! First use of a configured local MCP profile. Only probes are retried,
 //! never a tool request that may already have reached the queue.
+pub(crate) mod log;
+
 use crate::{
     client::{Client, RequestKind},
     paths, private_dir,
+    protocol::{Playback, STARTUP_TIMEOUT},
     setup::demand::{self, Launch},
     token,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use std::{
     env, fs, io,
     net::Ipv4Addr,
     os::{
         linux::net::SocketAddrExt,
         unix::{
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::MetadataExt,
             net::{SocketAddr, UnixListener, UnixStream},
         },
     },
@@ -29,7 +32,7 @@ use tokio::{
 
 const POLL: Duration = Duration::from_millis(100);
 
-pub async fn ensure_running(client: &Client) -> Result<()> {
+pub async fn ensure_running(client: &Client, request: &RequestKind) -> Result<()> {
     let dir = client
         .token_file
         .parent()
@@ -37,14 +40,16 @@ pub async fn ensure_running(client: &Client) -> Result<()> {
     if !dir.join("config.toml").is_file() {
         return Ok(());
     }
-    timeout(Duration::from_secs(90), start(client, dir))
+    let destination = matches!(request, RequestKind::Notify { .. }).then_some(client.playback);
+    timeout(STARTUP_TIMEOUT, start(client, dir, destination))
         .await
         .context("Kirika startup timed out. Check kirika status and the service log")?
 }
 
-async fn start(client: &Client, dir: &Path) -> Result<()> {
+async fn start(client: &Client, dir: &Path, destination: Option<Playback>) -> Result<()> {
     // This is separate from worker.lock, which the server itself needs.
-    // Serialize cold starts across adapters, including the readiness wait.
+    // Serialize cold starts only until HTTP responds. A missing desktop sink
+    // must never block another adapter's queue controls or client playback.
     let lock = fs::File::open(dir)?;
     loop {
         match lock.try_lock() {
@@ -57,11 +62,6 @@ async fn start(client: &Client, dir: &Path) -> Result<()> {
         .base
         .port_or_known_default()
         .context("missing port")?;
-    match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
-        Ok(_) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
-        Err(e) => return Err(e.into()),
-    }
     // The first live server creates a missing token. Never try to fix a
     // malformed credential by starting another process.
     match client.token_file.symlink_metadata() {
@@ -69,9 +69,20 @@ async fn start(client: &Client, dir: &Path) -> Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Ok(()),
         _ => {}
     }
+    match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+        Ok(_) => {
+            drop(lock);
+            if destination.is_none() || !client.token_file.is_file() {
+                return Ok(());
+            }
+            return wait_ready(client, destination, None).await;
+        }
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+        Err(e) => return Err(e.into()),
+    }
     match demand::launch(port).await? {
         Launch::Disabled => Ok(()),
-        Launch::Systemd => wait_ready(client).await,
+        Launch::Systemd => wait_ready(client, destination, Some(lock)).await,
         Launch::Native { headless } => {
             let mut child = spawn(port, headless)?;
             // Reap the server if it stops while the adapter is still running.
@@ -80,20 +91,38 @@ async fn start(client: &Client, dir: &Path) -> Result<()> {
             tokio::select! {
                 status = exit => anyhow::bail!(
                     "Kirika exited ({}). Check {}",
-                    status??, paths::logs()?.join("service.log").display()
+                    status??, paths::logs()?.join(log::NAME).display()
                 ),
-                result = wait_ready(client) => result,
+                result = wait_ready(client, destination, Some(lock)) => result,
             }
         }
     }
 }
 
-async fn wait_ready(client: &Client) -> Result<()> {
+async fn wait_ready(
+    client: &Client,
+    destination: Option<Playback>,
+    mut lock: Option<fs::File>,
+) -> Result<()> {
     loop {
         if client.token_file.is_file() {
             match client.request(RequestKind::Status(None)).await {
-                Ok((status, body)) if status.is_success() && body["ready"] == true => break,
-                Ok((http::StatusCode::SERVICE_UNAVAILABLE, body)) if body["ready"] == false => {}
+                Ok((status, body))
+                    if matches!(
+                        status,
+                        http::StatusCode::OK | http::StatusCode::SERVICE_UNAVAILABLE
+                    ) && body["ready"].is_boolean() =>
+                {
+                    drop(lock.take());
+                    // Let a headless server explain an impossible playback route immediately.
+                    if destination.is_none_or(|route| {
+                        route.available(&body, status.is_success())
+                            || (matches!(route, Playback::Server | Playback::Both)
+                                && body["audio"] == "disabled")
+                    }) {
+                        break;
+                    }
+                }
                 Err(e)
                     if e.downcast_ref::<reqwest::Error>()
                         .is_some_and(|e| e.is_connect() || e.is_timeout()) => {}
@@ -111,23 +140,7 @@ async fn wait_ready(client: &Client) -> Result<()> {
 fn spawn(port: u16, headless: bool) -> Result<tokio::process::Child> {
     let logs = paths::logs()?;
     private_dir(&logs)?;
-    let path = logs.join("service.log");
-    let log = fs::File::options()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    let meta = log.metadata()?;
-    ensure!(
-        meta.is_file()
-            && meta.nlink() == 1
-            && meta.mode() & 0o077 == 0
-            && meta.uid() == rustix::process::geteuid().as_raw(),
-        "expected a private log at {}",
-        path.display()
-    );
+    let log = log::open(&logs)?;
 
     // Unlike the worker, the shared server must outlive the adapter and
     // must not hold any of its JSON-RPC pipes open.

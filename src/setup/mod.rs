@@ -1,4 +1,5 @@
 //! User-scoped installation. All privileged system packages stay outside Kirika.
+pub(crate) mod completions;
 #[cfg(feature = "server")]
 pub(crate) mod demand;
 #[cfg(feature = "server")]
@@ -15,7 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-pub(crate) use manifest::{Kind, written};
+pub(crate) use manifest::{Kind, reset_client_settings, written};
 use manifest::{Manifest, absent, hash};
 use std::{
     env, fs,
@@ -234,6 +235,9 @@ pub fn show(json: bool) -> Result<()> {
         "engines":p.data.join("engines"),"voices":p.data.join("voices"),"import":p.data.join("import"),
         "cache":p.cache,"logs":p.logs,"state":p.state,"manifest":p.manifest()
     });
+    if let Some(family) = saved.as_ref().and_then(|m| m.model_family) {
+        info["model_family"] = serde_json::json!(family);
+    }
     let model = saved.and_then(|m| m.model);
     #[cfg(feature = "server")]
     let model = fs::read_to_string(p.config.join("config.toml"))
@@ -437,8 +441,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         }
     }
-    let mut restart = integrations::pause(&initial)?;
-    let _idle = worker_lock(&p)?;
+    let (mut restart, idle) = pause_and_lock(&initial)?;
     let mut m = initial;
     m.client = client;
     m.headless = o.headless || m.headless;
@@ -447,8 +450,8 @@ pub async fn run(cli: Cli) -> Result<()> {
     m.mkdir(&config)?;
     install_binary(&mut m, &env::current_exe()?)?;
     integrations::shortcut(&mut m)?;
-    integrations::completions(&mut m)?;
-    drop(_idle);
+    completions::install(&mut m)?;
+    drop(idle);
     drop(guard);
     provision(
         &p,
@@ -522,6 +525,7 @@ async fn provision(
         let _guard = Manifest::lock(p)?;
         let mut m = Manifest::load(p)?;
         m.model = Some(cfg.model);
+        m.model_family = Some(cfg.model_family);
         m.save()?;
         Ok(())
     }
@@ -548,7 +552,7 @@ pub async fn repair() -> Result<()> {
     m.marker()?;
     m.save()?;
     integrations::shortcut(&mut m)?;
-    integrations::completions(&mut m)?;
+    completions::install(&mut m)?;
     drop(guard);
     let cli = <Cli as clap::Parser>::parse_from(["kirika", "setup", "--yes"]);
     provision(
@@ -644,11 +648,9 @@ pub fn remove(opts: Removal) -> Result<()> {
         );
     }
     let had_service = m.files.values().any(|e| e.kind == Kind::Service);
-    if !had_service {
-        drop(worker_lock(&p)?);
-    }
+    let (mut restart, _worker) = pause_and_lock(&m)?;
     integrations::detach(&mut m)?;
-    let _worker = worker_lock(&p)?;
+    restart.cancel();
     // Keep the uninstaller available until all other operations succeed.
     remove.sort_by_key(|path| matches!(m.files[path].kind, Kind::Binary | Kind::Shortcut));
     for path in remove {
@@ -669,6 +671,14 @@ pub fn remove(opts: Removal) -> Result<()> {
         "some files changed, retained their records for review"
     );
     Ok(())
+}
+
+// Only a verified, managed unit may be stopped. On lock failure the restart
+// guard restores it before any registration or installed file is changed.
+fn pause_and_lock(m: &Manifest) -> Result<(integrations::Restart, Option<fs::File>)> {
+    let restart = integrations::pause(m)?;
+    let worker = worker_lock(&m.paths)?;
+    Ok((restart, worker))
 }
 
 fn worker_lock(p: &Paths) -> Result<Option<fs::File>> {

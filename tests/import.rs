@@ -12,6 +12,8 @@ use std::{
 fn import(root: &Path, name: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_kirika"));
     command
+        .env_remove("KIRIKA_HOME")
+        .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_DATA_HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
         .args(["import-voice", "--name", name, "--source"])

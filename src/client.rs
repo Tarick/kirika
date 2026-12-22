@@ -70,7 +70,7 @@ fn endpoint(address: &str, port: Option<u16>) -> Result<Url> {
     Ok(base)
 }
 
-const SETTINGS_FILE: &str = "client.json";
+pub(crate) const SETTINGS_FILE: &str = "client.json";
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -128,12 +128,7 @@ pub fn configure(
             server.is_none() && token_file.is_none() && playback.is_none(),
             "--reset cannot be combined with --server, --token-file or --playback"
         );
-        match fs::remove_file(&path) {
-            Ok(()) => eprintln!("Removed {}", path.display()),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
-        }
-        return Ok(());
+        return crate::setup::reset_client_settings(&path);
     }
     let mut settings = Settings::load(&path)?;
     if server.is_none() && token_file.is_none() && playback.is_none() {
@@ -207,7 +202,10 @@ impl Client {
             _ => Settings::default(),
         };
         let address = server.or(saved.server);
-        let base = endpoint(address.as_deref().unwrap_or("127.0.0.1"), port)?;
+        let base = endpoint(
+            address.as_deref().unwrap_or(crate::protocol::LOCAL_SERVER),
+            port,
+        )?;
         let token_file = token_file.or(saved.token_file);
         // An explicit loopback destination may be an SSH tunnel.
         #[cfg(feature = "server")]

@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub const DEFAULT_PORT: u16 = 8765;
+pub const LOCAL_SERVER: &str = "127.0.0.1";
+pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 pub const PLAYBACK_HEADER: &str = "x-kirika-playback";
 pub const ACK_HEADER: &str = "x-kirika-ack";
@@ -37,6 +39,27 @@ pub enum Playback {
 }
 
 impl Playback {
+    pub fn available(self, reply: &serde_json::Value, http_ok: bool) -> bool {
+        if let Some(ready) = reply["destinations"][self.name()].as_bool() {
+            return ready;
+        }
+        // Older services report a single readiness flag affected by desktop audio.
+        let state_ok = |key: &str| {
+            matches!(reply[key].as_str(), Some("ready" | "simulated"))
+                || (key == "model" && reply[key] == "idle")
+        };
+        let server = http_ok && reply["ready"] == true && state_ok("audio");
+        let client = (http_ok || reply["audio"] == "unavailable")
+            && ["model", "voice", "fallback_cache"]
+                .into_iter()
+                .all(state_ok);
+        match self {
+            Self::Server => server,
+            Self::Client | Self::File => client,
+            Self::Both => client && server,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Server => "server",

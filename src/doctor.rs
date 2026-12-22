@@ -178,27 +178,11 @@ async fn readiness(client: &Client, secret: &str) -> Result<Check> {
 }
 
 fn readiness_check(ready: &Value, http_ok: bool, playback: Playback) -> Check {
-    let state_ok = |key: &str| {
-        matches!(ready[key].as_str(), Some("ready" | "simulated"))
-            || (key == "model" && ready[key] == "idle")
-    };
-    // Older servers reported one readiness value influenced by the desktop sink.
-    let server = http_ok && ready["ready"] == true && state_ok("audio");
-    let client = (http_ok || ready["audio"] == "unavailable")
-        && ["model", "voice", "fallback_cache"]
+    let destinations: serde_json::Map<String, Value> =
+        [Playback::Server, Playback::Client, Playback::Both]
             .into_iter()
-            .all(state_ok);
-    let destinations: serde_json::Map<String, Value> = [
-        ("server", server),
-        ("client", client),
-        ("both", server && client),
-    ]
-    .into_iter()
-    .map(|(route, legacy)| {
-        let available = ready["destinations"][route].as_bool().unwrap_or(legacy);
-        (route.into(), json!(available))
-    })
-    .collect();
+            .map(|route| (route.name().into(), json!(route.available(ready, http_ok))))
+            .collect();
     let playback = playback.name();
     let is_ready = destinations
         .get(playback)

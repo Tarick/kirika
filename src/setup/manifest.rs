@@ -47,6 +47,8 @@ pub struct Manifest {
     pub paths: Paths,
     pub models_dir: PathBuf,
     pub model: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<crate::model::Family>,
     pub client: bool,
     pub headless: bool,
     // Omit the default to preserve the checksum of existing v1 receipts.
@@ -191,6 +193,7 @@ impl Manifest {
             models_dir: paths.data.join("models"),
             paths,
             model: None,
+            model_family: None,
             client: false,
             headless: false,
             manual_start: false,
@@ -296,10 +299,7 @@ impl Manifest {
             Kind::Marker => p.home.is_some() && path == p.data.join("bin/.kirika-home"),
             Kind::Shortcut => !self.portable && p.home.is_some() && path == paths::shortcut()?,
             Kind::Completion => {
-                !self.portable
-                    && integrations::completion_paths()?
-                        .iter()
-                        .any(|(_, p)| p == path)
+                !self.portable && completions::paths(self)?.iter().any(|(_, p)| p == path)
             }
             Kind::Service => !self.portable && path == unit()?,
             Kind::Worker => path.starts_with(p.data.join("engines")),
@@ -315,7 +315,7 @@ impl Manifest {
                 .iter()
                 .any(|v| path == p.logs.join(v)),
             Kind::Lock => path == p.config.join("worker.lock"),
-            Kind::Personal => ["token", "client.json", "config.toml"]
+            Kind::Personal => ["token", crate::client::SETTINGS_FILE, "config.toml"]
                 .iter()
                 .any(|v| path == p.config.join(v)),
             Kind::Voice => {
@@ -447,17 +447,43 @@ impl Manifest {
     }
 }
 
+fn tracked_installation() -> Result<Option<(File, Manifest)>> {
+    // A standalone client only needs a config directory.
+    let Ok(state) = paths::xdg("XDG_STATE_HOME", ".local/state") else {
+        return Ok(None);
+    };
+    if absent(&state.join("installation.json"))? {
+        return Ok(None);
+    }
+    let paths = Paths::current()?;
+    let guard = Manifest::lock(&paths)?;
+    Ok(Some((guard, Manifest::load(&paths)?)))
+}
+
+// Reset is explicit and also works for malformed or already missing settings.
+// Serialize the deletion with maintenance and allow a retry after a failed save.
+pub fn reset_client_settings(path: &Path) -> Result<()> {
+    let tracked = tracked_installation()?;
+    match fs::remove_file(path) {
+        Ok(()) => eprintln!("Removed {}", path.display()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+    if let Some((_guard, mut m)) = tracked
+        && m.files.remove(path).is_some()
+    {
+        m.cleanup()?;
+    }
+    Ok(())
+}
+
 // Called only after a successful write by Kirika. Never adopt pre-existing
 // user files just because they were present in a directory during setup.
 pub fn written(path: &Path, kind: Kind, new: bool) {
     let track = || -> Result<()> {
-        let state = paths::xdg("XDG_STATE_HOME", ".local/state")?;
-        if !state.join("installation.json").is_file() {
+        let Some((_lock, mut m)) = tracked_installation()? else {
             return Ok(());
-        }
-        let paths = Paths::current()?;
-        let _lock = Manifest::lock(&paths)?;
-        let mut m = Manifest::load(&paths)?;
+        };
         if !new && !m.files.contains_key(path) {
             return Ok(());
         }

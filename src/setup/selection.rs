@@ -261,6 +261,32 @@ fn ask_voices(cfg: &mut Config) -> Result<()> {
     Ok(())
 }
 
+fn recorded_family(m: &Manifest, choice: Option<Choice>) -> Result<Option<Family>> {
+    let Some(path) = &m.model else {
+        return Ok(None);
+    };
+    if path.is_file()
+        && let Some(family) = Family::detect(path)?
+    {
+        return Ok(Some(family));
+    }
+    // Legacy receipts lack a family. Only infer one for known catalog names.
+    let family = m
+        .model_family
+        .or_else(|| match path.file_name()?.to_str()? {
+            model::KOKORO_FILE | model::MULTILINGUAL_FILE => Some(Family::Kokoro),
+            model::HIGGS_FILE => Some(Family::Higgs),
+            _ => None,
+        })
+        .or_else(|| choice.and_then(Choice::family));
+    ensure!(
+        family.is_some() || matches!(choice, Some(Choice::Auto)),
+        "cannot determine the model family for {}. Run setup with --model-family higgs or --model-family kokoro",
+        path.display()
+    );
+    Ok(family)
+}
+
 pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
     let saved = desktop::saved(&m.paths)?;
     let saved_family = saved.as_ref().map(|c| c.model_family);
@@ -304,15 +330,12 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
     let mut device = cli.device.clone();
     let prior_backend = cfg.backend;
     let prior_device = cfg.device.clone();
-    let prior_family = saved_family.or_else(|| {
-        m.model.as_ref().map(|p| {
-            if p.ends_with(model::KOKORO_FILE) || p.ends_with(model::MULTILINGUAL_FILE) {
-                Family::Kokoro
-            } else {
-                Family::Higgs
-            }
-        })
-    });
+    let new_directory = o.models_dir.is_some() || variable("KIRIKA_MODELS_DIR").is_some();
+    let prior_family = if saved_family.is_some() || external.is_some() || new_directory {
+        saved_family
+    } else {
+        recorded_family(m, choice)?
+    };
     let ram = host_memory();
     loop {
         cfg.backend = prior_backend;
@@ -338,10 +361,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
         });
         cfg.model_family = family;
         let mut selected = external.clone().or_else(|| {
-            if o.models_dir.is_some()
-                || variable("KIRIKA_MODELS_DIR").is_some()
-                || prior_family != Some(family)
-            {
+            if new_directory || prior_family != Some(family) {
                 return None;
             }
             if !cfg.model.as_os_str().is_empty() {
@@ -518,6 +538,23 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_external_weights_need_a_known_family() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut m = Manifest::fresh(crate::paths::Paths::at(Some(dir.path().into()))?)?;
+        let path = dir.path().join("custom.gguf");
+        fs::write(&path, b"GGUF")?;
+        m.model = Some(path);
+        assert!(recorded_family(&m, None).is_err());
+        assert_eq!(
+            recorded_family(&m, Some(Choice::Kokoro))?,
+            Some(Family::Kokoro)
+        );
+        m.model_family = Some(Family::Kokoro);
+        assert_eq!(recorded_family(&m, None)?, Some(Family::Kokoro));
+        Ok(())
+    }
+
     #[test]
     fn recommend_by_dedicated_capacity_and_availability() {
         for (total, free) in [

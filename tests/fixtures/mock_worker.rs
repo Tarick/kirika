@@ -122,6 +122,11 @@ async fn serve() -> Result<()> {
         .route("/v1/audio/speech", post(speech));
 
     if let Some(config) = config {
+        if let Some(gate) = env::var_os("MOCK_START_GATE") {
+            while !Path::new(&gate).exists() {
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
         let socket = config["host"]
             .as_str()
             .and_then(|s| s.strip_prefix("unix:"))

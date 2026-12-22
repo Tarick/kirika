@@ -105,6 +105,10 @@ fn shell_completions_follow_the_build_and_survive_until_uninstall() -> Result<()
     let invoke = |args: &[&str]| ok(run(root, BIN, args).env("XDG_DATA_HOME", &data));
     invoke(&["setup", "--client", "--yes"])?;
     let script = fs::read_to_string(&bash)?;
+    assert_eq!(
+        String::from_utf8(invoke(&["completions", "bash"])?.stdout)?,
+        script
+    );
     assert!(script.contains("_kirika"));
     assert!(fs::read_to_string(&zsh)?.starts_with("#compdef kirika"));
     for path in [&bash, &zsh] {
@@ -123,6 +127,46 @@ fn shell_completions_follow_the_build_and_survive_until_uninstall() -> Result<()
     }
     invoke(&["uninstall", "--yes"])?;
     assert!(!bash.exists() && !zsh.exists());
+    Ok(())
+}
+
+#[test]
+fn custom_home_keeps_completion_paths_and_forgets_reset_settings() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    let data = root.join("original");
+    let home = root.join("app");
+    let exe = home.join("bin/kirika");
+    let bash = data.join("bash-completion/completions/kirika");
+    ok(run(
+        root,
+        BIN,
+        &[
+            "setup",
+            "--home",
+            "app",
+            "--client",
+            "--yes",
+            "--server",
+            "localhost",
+        ],
+    )
+    .env("XDG_DATA_HOME", &data))?;
+    let script = fs::read(&bash)?;
+    fs::remove_file(&bash)?;
+    let invoke = |args: &[&str]| ok(&mut run(root, &exe, args));
+    invoke(&["paths", "--json"])?;
+    invoke(&["config", "--reset"])?;
+    assert!(!home.join("config/client.json").exists());
+    invoke(&["repair"])?;
+    assert_eq!(fs::read(&bash)?, script);
+    assert!(
+        !root
+            .join(".local/share/bash-completion/completions/kirika")
+            .exists()
+    );
+    invoke(&["uninstall", "--purge", "--yes"])?;
+    assert!(!bash.exists());
     Ok(())
 }
 

@@ -55,7 +55,13 @@ fn simulator(config: &Path) -> Command {
 fn configured(binary: impl AsRef<std::ffi::OsStr>, config: &Path) -> Command {
     let mut command = Command::new(binary);
     command
+        .env_remove("KIRIKA_HOME")
+        .env_remove("KIRIKA_MODEL")
+        .env_remove("KIRIKA_MODELS_DIR")
         .env("XDG_CONFIG_HOME", config)
+        .env("XDG_STATE_HOME", config.join("state"))
+        .env("XDG_CACHE_HOME", config.join("cache"))
+        .env("XDG_DATA_HOME", config.join("data"))
         .env_remove("KIRIKA_SERVER")
         .env_remove("KIRIKA_PLAYBACK")
         .env_remove("KIRIKA_TOKEN_FILE")
@@ -184,7 +190,11 @@ async fn live_http_speech_and_cached_error() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let output = tmp.path().join("recordings");
     let (mut server, port) = listen(
-        kirika(&config)
+        // Only this opt-in server uses the installed desktop data and cache.
+        Command::new(env!("CARGO_BIN_EXE_kirika"))
+            .env_remove("KIRIKA_HOME")
+            .env("XDG_CONFIG_HOME", &config)
+            .kill_on_drop(true)
             .args(["serve", "--isolated-dir"])
             .arg(&output),
     )

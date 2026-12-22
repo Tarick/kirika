@@ -24,7 +24,9 @@ Each client launches its own `kirika mcp` process over stdin and stdout. Both ad
 
 ## On-demand startup
 
-On a configured desktop, the first local tool call starts the background HTTP service. Starting an agent or listing its tools leaves the model unloaded. The adapter waits up to 90 seconds for startup, so the first call may take longer. Multiple sessions share the service, even after the original session closes.
+On a configured desktop, the first local tool call starts the background HTTP service. Starting an agent or listing its tools leaves the model unloaded. Multiple sessions share the service, even after the original session closes.
+
+Queue controls and voice listings work as soon as HTTP responds. Before submitting speech, the adapter waits up to 90 seconds for the selected playback destination, including when reconnecting during startup. Client playback can proceed while desktop audio is unavailable. The adapter retries readiness checks and submits each speech request once.
 
 After **15 minutes without work** the service releases the model. HTTP stays available. The next speech request reloads the worker. Use `kirika shutdown` to stop the on-demand service before maintenance. A later MCP call can start it again. Use `kirika stop` to cancel speech while keeping the service running.
 

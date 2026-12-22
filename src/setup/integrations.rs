@@ -1,50 +1,4 @@
 use super::*;
-use clap::CommandFactory;
-use clap_complete::Shell;
-
-pub(super) fn completion_paths() -> Result<[(Shell, PathBuf); 2]> {
-    let data = paths::standard("XDG_DATA_HOME", ".local/share")?;
-    Ok([
-        (Shell::Bash, data.join("bash-completion/completions/kirika")),
-        (Shell::Zsh, data.join("zsh/site-functions/_kirika")),
-    ])
-}
-
-pub fn completions(m: &mut Manifest) -> Result<()> {
-    if m.portable {
-        return Ok(());
-    }
-    for (shell, path) in completion_paths()? {
-        let mut script = Vec::new();
-        clap_complete::generate(shell, &mut Cli::command(), "kirika", &mut script);
-        let missing = absent(&path)?;
-        if !missing {
-            let Some(entry) = m.files.get(&path).filter(|e| e.kind == Kind::Completion) else {
-                eprintln!("Keeping existing {}", path.display());
-                continue;
-            };
-            if entry.check(&path).is_err() {
-                eprintln!("Keeping modified {}", path.display());
-                continue;
-            }
-            if entry.digest == manifest::digest(&script[..])? {
-                continue;
-            }
-        }
-        let parent = path.parent().unwrap();
-        m.mkdir(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        tmp.write_all(&script)?;
-        if missing {
-            tmp.persist_noclobber(&path)?;
-        } else {
-            tmp.persist(&path)?;
-        }
-        m.record(&path, Kind::Completion)?;
-        m.save()?;
-    }
-    Ok(())
-}
 
 pub fn shortcut(m: &mut Manifest) -> Result<()> {
     if m.portable || m.paths.home.is_none() {
@@ -179,7 +133,7 @@ pub fn set_startup(m: &mut Manifest, o: &Options, restart: &mut Restart) -> Resu
         if !absent(unit)? {
             entry.remove(unit)?;
         }
-        restart.0 = false;
+        restart.cancel();
         m.files.retain(|_, e| e.kind != Kind::Service);
         m.save()?;
         return checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
@@ -276,6 +230,10 @@ pub fn active() -> Result<bool> {
 // Restore a running user service even when a component download fails.
 pub struct Restart(bool);
 impl Restart {
+    pub fn cancel(&mut self) {
+        self.0 = false;
+    }
+
     pub fn resume(mut self) -> Result<()> {
         if self.0 {
             self.0 = false;
@@ -309,17 +267,24 @@ pub fn pause(m: &Manifest) -> Result<Restart> {
 }
 
 pub fn ready(m: &Manifest) -> Result<()> {
+    use crate::protocol::{LOCAL_SERVER, Playback, STARTUP_TIMEOUT};
     eprintln!("Waiting for local speech service");
     let start = std::time::Instant::now();
-    while start.elapsed().as_secs() < 90 {
+    let destination = if m.headless {
+        Playback::Client
+    } else {
+        Playback::Server
+    };
+    while start.elapsed() < STARTUP_TIMEOUT {
         let out = Command::new(&m.paths.executable)
             .env_remove("KIRIKA_HOME")
-            .args(["status", "--server", "127.0.0.1:8765", "--token-file"])
-            .arg(m.paths.config.join("token"))
+            .args(["status", "--server", LOCAL_SERVER, "--token-file"])
+            .arg(crate::token::default_path(&m.paths.config))
+            .args(["--playback", destination.name()])
             .output()?;
         if let Ok(status) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
             && status["mode"] == "live"
-            && (status["ready"] == true || m.headless && status["destinations"]["client"] == true)
+            && destination.available(&status, out.status.success())
         {
             eprintln!("Kirika is ready");
             return Ok(());

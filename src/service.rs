@@ -97,6 +97,7 @@ pub async fn serve(dir: &FsPath, port: u16, opts: &Options, cfg: Option<Config>)
     let result = tokio::select! {
         result = axum::serve(listener, app) => result.context("serve HTTP"),
         result = consumer.run(&mut pipeline) => result,
+        result = crate::demand::log::maintain(), if opts.on_demand => result.context("rotate service log"),
         peer = crate::demand::wait_for_shutdown(control) => {
             shutdown_peer = Some(peer?);
             Ok(())

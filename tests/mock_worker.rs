@@ -518,7 +518,22 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
         "{}",
         String::from_utf8_lossy(&success.stderr)
     );
-    ensure!(fs::read_to_string(config)?.contains("model_family = \"kokoro\"") && voice.is_file());
+    ensure!(fs::read_to_string(&config)?.contains("model_family = \"kokoro\"") && voice.is_file());
+    let receipt: Value = serde_json::from_slice(&fs::read(home.join("state/installation.json"))?)?;
+    assert_eq!(receipt["model_family"], "kokoro");
+    fs::remove_file(&config)?;
+    let recovered = command()
+        .args(["setup", "--yes", "--backend", "cpu", "--engine"])
+        .arg(root.join("audiocpp_server"))
+        .output()
+        .await?;
+    ensure!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    let saved = fs::read_to_string(&config)?;
+    ensure!(saved.contains("model_family = \"kokoro\"") && saved.contains("small.gguf"));
     let out = command()
         .args(["uninstall", "--purge", "--yes"])
         .output()
@@ -682,6 +697,79 @@ async fn switch_families_and_keep_the_original_voice() -> Result<()> {
 
 #[path = "fixtures/mcp.rs"]
 mod mcp;
+
+#[tokio::test]
+#[ignore = "binds a loopback TCP listener and Unix sockets"]
+async fn mcp_reconnect_waits_for_the_worker_but_queue_access_needs_no_audio() -> Result<()> {
+    use mcp::Adapter;
+    use serde_json::json;
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    fs::remove_file(root.join("sink-present"))?;
+    let gate = root.join("start-worker");
+    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port()
+        .to_string();
+    let launch = || {
+        let mut cmd = configured(root);
+        cmd.env("MOCK_START_GATE", &gate)
+            .args(["mcp", "--port", &port]);
+        cmd
+    };
+    let version = "2025-11-25";
+    let mut control = Adapter::launch(&mut launch(), version).await?;
+    let mut client = Adapter::launch(launch().args(["--playback", "client"]), version).await?;
+    let mut desktop = Adapter::launch(&mut launch(), version).await?;
+    let result = timeout(Duration::from_secs(15), async {
+        // HTTP is listening, but the mock worker cannot finish loading yet.
+        control.call("speech_queue", json!({}), false).await?;
+        let mut speech =
+            std::pin::pin!(client.call("speak", json!({"text":"After warmup"}), false));
+        ensure!(
+            timeout(Duration::from_millis(300), &mut speech)
+                .await
+                .is_err()
+        );
+        fs::write(&gate, [])?;
+        let job = speech.await?;
+        ensure!(job["state"] == "played", "{job}");
+
+        // An adapter waiting for desktop playback must release the startup lock.
+        let mut speech = std::pin::pin!(desktop.call(
+            "speak",
+            json!({"text":"After recovery","wait":true}),
+            false
+        ));
+        ensure!(
+            timeout(Duration::from_millis(300), &mut speech)
+                .await
+                .is_err()
+        );
+        control.call("list_voices", json!({}), false).await?;
+        sleep(Duration::from_millis(2100)).await;
+        fs::write(root.join("sink-present"), [])?;
+        ensure!(speech.await?["state"] == "played");
+        let log = fs::read_to_string(root.join("state/kirika/service.log"))?;
+        ensure!(
+            log.matches("PipeWire output unavailable").count() == 1,
+            "{log}"
+        );
+        let requests = fs::read_to_string(root.join("requests.jsonl"))?;
+        for message in ["After warmup", "After recovery"] {
+            ensure!(requests.matches(message).count() == 1);
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    let stopped = configured(root).arg("shutdown").status().await?;
+    result??;
+    ensure!(stopped.success());
+    control.close().await?;
+    client.close().await?;
+    desktop.close().await
+}
 
 #[tokio::test]
 #[ignore = "binds a loopback TCP listener and Unix sockets"]

@@ -134,7 +134,7 @@ impl Adapter {
     async fn forward(&self, request: RequestKind) -> CallToolResult {
         #[cfg(feature = "server")]
         if self.auto_start
-            && let Err(err) = crate::demand::ensure_running(&self.client).await
+            && let Err(err) = crate::demand::ensure_running(&self.client, &request).await
         {
             return failure("service_start_failed", &format!("{err:#}"));
         }

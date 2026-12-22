@@ -23,7 +23,7 @@ fn copy(src: &Path, dest: &Path, entry: &manifest::Entry) -> Result<()> {
 }
 
 fn rewrite(m: &mut Manifest, changes: &BTreeMap<PathBuf, PathBuf>) -> Result<()> {
-    for file in ["config.toml", "client.json"] {
+    for file in ["config.toml", crate::client::SETTINGS_FILE] {
         let path = m.paths.config.join(file);
         if absent(&path)? {
             continue;
@@ -93,7 +93,12 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
         if old.models_dir == p.data.join("models") {
             new.models_dir = new.paths.data.join("models");
         }
-        for name in ["config.toml", "client.json", "token", "notifications.toml"] {
+        for name in [
+            "config.toml",
+            crate::client::SETTINGS_FILE,
+            "token",
+            "notifications.toml",
+        ] {
             let path = p.config.join(name);
             ensure!(
                 absent(&path)? || old.files.contains_key(&path),
@@ -171,9 +176,7 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
     ensure!(o.yes || confirm("Proceed with migration?")?, "cancelled");
     let service = old.files.values().any(|e| e.kind == Kind::Service);
     let agents = old.integrations.clone();
-    if !service && agents.is_empty() {
-        drop(worker_lock(p)?);
-    }
+    let (mut restart, worker) = pause_and_lock(&old)?;
     new.mkdir(&target)?;
     let state = new.paths.state.clone();
     new.mkdir(&state)?;
@@ -197,10 +200,6 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
     if home {
         rewrite(&mut new, &changes)?;
     }
-    if service || !agents.is_empty() {
-        integrations::detach(&mut old)?;
-    }
-    let _worker = worker_lock(p)?;
     for (src, _) in &copies {
         old.files[src].check(src)?;
     }
@@ -221,20 +220,24 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
             .arg("--json")
             .stdout(std::process::Stdio::null()),
     )?;
-    drop(_worker);
-    integrations::install(
-        &mut new,
-        &Options {
-            systemd: service,
-            codex: agents.contains("codex"),
-            claude: agents.contains("claude"),
-            ..Default::default()
-        },
-    )?;
-    if service {
-        integrations::ready(&new)?;
-    }
     if home {
+        if service || !agents.is_empty() {
+            integrations::detach(&mut old)?;
+        }
+        integrations::install(
+            &mut new,
+            &Options {
+                systemd: service,
+                codex: agents.contains("codex"),
+                claude: agents.contains("claude"),
+                ..Default::default()
+            },
+        )?;
+        if service {
+            // Installation already enabled and started the relocated unit.
+            restart.cancel();
+            integrations::ready(&new)?;
+        }
         for (path, e) in &old.files {
             if e.kind == Kind::Shortcut || changes.contains_key(path) {
                 e.remove(path)?;
@@ -244,10 +247,13 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
         old.files.clear();
         old.cleanup()?;
     } else {
+        // Moving only weights leaves the executable and all launchers in place.
         for (src, _) in copies {
             old.files[&src].remove(&src)?;
         }
     }
+    drop(worker);
+    restart.resume()?;
     eprintln!(
         "Migration complete. Executable: {}",
         new.paths.executable.display()
@@ -258,6 +264,30 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_worker_preserves_agent_registration_and_destination() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = Paths::at(Some(tmp.path().join("app")))?;
+        let mut m = Manifest::fresh(p.clone())?;
+        m.mkdir(&p.state)?;
+        m.mkdir(&p.config)?;
+        m.integrations.insert("codex".into());
+        let lock = fs::File::create(p.config.join("worker.lock"))?;
+        lock.try_lock()?;
+        m.save()?;
+        let dest = tmp.path().join("new");
+        let options = Options {
+            move_home: Some(dest.clone()),
+            yes: true,
+            ..Default::default()
+        };
+        let err = relocate(&p, &options).unwrap_err();
+        assert!(err.to_string().contains("active Kirika worker"));
+        assert!(!dest.exists());
+        assert!(Manifest::load(&p)?.integrations.contains("codex"));
+        Ok(())
+    }
 
     #[test]
     fn move_weights_checks_collision_and_keeps_other_files() -> Result<()> {
