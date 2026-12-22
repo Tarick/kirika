@@ -1,0 +1,16 @@
+[Unit]
+Description=Kirika local voice notifications
+Wants=pipewire.service wireplumber.service
+After=pipewire.service wireplumber.service
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/kirika serve
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=20s
+UMask=0077
+
+[Install]
+WantedBy=default.target

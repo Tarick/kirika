@@ -1,0 +1,6 @@
+/target/
+/.local/
+/runs/
+*.gguf
+*.wav
+*.log

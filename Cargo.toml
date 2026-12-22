@@ -1,0 +1,47 @@
+[package]
+name = "kirika"
+version = "0.1.0"
+edition = "2024"
+description = "Local Higgs Audio v3 voice notifications and GPU benchmarks"
+publish = false
+
+[features]
+default = ["server"]
+# The CLI and stdio MCP adapter are always available.
+server = [
+    "dep:axum", "dep:base64", "dep:futures-util", "dep:getrandom",
+    "dep:kaldi-fbank", "dep:ort", "dep:soxr-sys",
+    "dep:sha2", "dep:subtle", "dep:toml",
+    "tokio/net", "tokio/sync",
+]
+# Opt in to the integration test that launches external Codex and Claude Code binaries.
+agent-tests = ["server"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+http = "1"
+hound = "3.5"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+rmcp = { version = "3.16", default-features = false, features = ["macros", "server", "transport-io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "time", "signal", "io-util", "process"] }
+
+# Desktop service, local speech and benchmarks.
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+base64 = { version = "0.22", optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+getrandom = { version = "0.4", optional = true }
+kaldi-fbank = { version = "0.3", optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-23"], optional = true }
+sha2 = { version = "0.10", optional = true }
+soxr-sys = { version = "0.1.3", optional = true }
+subtle = { version = "2", optional = true }
+toml = { version = "0.9", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
