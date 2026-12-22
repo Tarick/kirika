@@ -30,6 +30,10 @@ pub enum Failure {
     MalformedJson,
     InvalidRequest,
     UnknownVoice,
+    UnsupportedControl,
+    UnsupportedLanguage,
+    MissingUnidic,
+    MissingMecab,
     InvalidText,
     SynthesisFailed,
     PlaybackFailed,
@@ -42,6 +46,18 @@ impl Failure {
         match self {
             Self::MalformedJson => "The request contains invalid JSON.",
             Self::InvalidRequest => "Check the text and speech settings in your request.",
+            Self::MissingUnidic => {
+                "Japanese needs the multilingual Kokoro model with UniDic. Run kirika setup --add-language ja on the server."
+            }
+            Self::MissingMecab => {
+                "Japanese needs MeCab. Run kirika setup --add-language ja on the server or install libmecab2."
+            }
+            Self::UnsupportedLanguage => {
+                "Kokoro has no voice for this language. Choose a supported language or use Higgs."
+            }
+            Self::UnsupportedControl => {
+                "Kokoro does not support emotion, style, pitch, speed or sound effects in Kirika."
+            }
             Self::UnknownVoice => "Choose a voice from the list of available voices.",
             Self::InvalidText => "Send non-empty plain text without model control tags.",
             Self::SynthesisFailed => "The speech engine is unavailable.",
@@ -226,7 +242,11 @@ impl Queue {
         };
         let catalog = match pipeline {
             Pipeline::Simulated { .. } => VoiceList {
+                family: crate::Family::Higgs,
                 default_voice: "test".into(),
+                languages: Default::default(),
+                language_voices: Default::default(),
+                unavailable: Default::default(),
                 voices: vec!["kirika".into(), "test".into()],
             },
             Pipeline::Live(live) => live.voices.list(),

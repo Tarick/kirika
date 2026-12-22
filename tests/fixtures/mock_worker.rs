@@ -18,8 +18,12 @@ use tokio::{net::UnixListener, time::sleep};
 pub const LAUNCHER: &str = r#"#!/bin/sh
 set -eu
 case "$1" in
-    --version) printf 'mock audio.cpp\nbackends:vulkan\n' ;;
+    --version) printf 'mock audio.cpp\nbackends:cpu,vulkan\n' ;;
     --backend)
+        if [ "$2" = cpu ]; then
+            echo '{"devices":[{"backend":"cpu","type":"cpu","index":0,"name":"CPU","description":"Mock CPU"}]}'
+            exit 0
+        fi
         [ "$2" = vulkan ] && [ "$3" = --list-devices ] && [ "$4" = --json ] || exit 2
         echo '{"devices":[{"backend":"vulkan","type":"gpu","index":0,"name":"Mock GPU","description":"Mock GPU"}]}'
         ;;
@@ -40,6 +44,15 @@ async fn speech(Json(request): Json<Value>) -> Response {
         .unwrap();
     writeln!(log, "{request}").unwrap();
     let input = request["input"].as_str().unwrap();
+    if request["model"] == "kokoro"
+        && (request["voice"].as_str().is_none()
+            || request.get("options").is_some()
+            || input.contains("<|")
+            || env::var_os("MOCK_NO_KOKORO").is_some()
+            || (request["voice"] == "jm_kumo" && env::var_os("MOCK_NO_JAPANESE").is_some()))
+    {
+        return (StatusCode::BAD_REQUEST, "bad Kokoro request").into_response();
+    }
     if input.contains("FAIL_ONCE") {
         let marker = env::var_os("MOCK_FAIL_MARKER").unwrap();
         if !Path::new(&marker).exists() {
@@ -79,20 +92,36 @@ async fn speech(Json(request): Json<Value>) -> Response {
 #[tokio::test]
 #[ignore = "binds a Unix domain socket"]
 async fn serve() -> Result<()> {
+    let config: Option<Value> = env::var_os("MOCK_WORKER_CONFIG")
+        .map(|p| -> Result<_> { Ok(serde_json::from_slice(&fs::read(p)?)?) })
+        .transpose()?;
+    let backend = config
+        .as_ref()
+        .map_or(json!("vulkan"), |c| c["backend"].clone());
+    let model = config
+        .as_ref()
+        .map_or(Value::Null, |c| c["models"][0].clone());
+    if model["id"] == "kokoro" {
+        ensure!(
+            model["family"] == "kokoro_tts"
+                && model.get("voice_presets").is_none()
+                && model.get("default_voice_preset").is_none()
+        );
+    } else if config.is_some() {
+        ensure!(model["id"] == "higgs" && model["family"] == "higgs_audio_tts");
+    }
     let app = Router::new()
-        .route("/health", get(async || Json(json!({"backend":"vulkan"}))))
+        .route(
+            "/health",
+            get(move || async move { Json(json!({"backend":backend})) }),
+        )
         .route(
             "/v1/models",
-            get(async || {
-                Json(json!({"data":[{
-                    "id":"higgs","family":"higgs_audio_tts","task":"tts","device":0
-                }]}))
-            }),
+            get(move || async move { Json(json!({"data":[model]})) }),
         )
         .route("/v1/audio/speech", post(speech));
 
-    if let Some(path) = env::var_os("MOCK_WORKER_CONFIG") {
-        let config: Value = serde_json::from_slice(&fs::read(path)?)?;
+    if let Some(config) = config {
         let socket = config["host"]
             .as_str()
             .and_then(|s| s.strip_prefix("unix:"))

@@ -1,5 +1,5 @@
 use crate::{
-    Config,
+    Config, Family,
     audio::{self, Clip},
     backend::Runtime,
     process::WorkerDir,
@@ -24,7 +24,11 @@ use tokio::{
 pub struct Fault(pub &'static str);
 impl std::fmt::Display for Fault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        match self.0 {
+            "missing_unidic" => f.write_str(crate::queue::Failure::MissingUnidic.detail()),
+            "missing_mecab" => f.write_str(crate::queue::Failure::MissingMecab.detail()),
+            _ => f.write_str(self.0),
+        }
     }
 }
 impl std::error::Error for Fault {}
@@ -48,6 +52,10 @@ fn worker_error(message: &str) -> Fault {
     Fault(
         if lower.contains("max_tokens") || lower.contains("token limit") {
             "generation_limit"
+        } else if lower.contains("unidic") || lower.contains("kokoro japanese g2p") {
+            "missing_unidic"
+        } else if lower.contains("mecab") || lower.contains("cannot load japanese dictionary") {
+            "missing_mecab"
         } else {
             "worker_rejected"
         },
@@ -55,6 +63,8 @@ fn worker_error(message: &str) -> Fault {
 }
 
 pub struct Worker {
+    family: Family,
+    kokoro_voice: String,
     process: Child,
     client: Client,
     _dir: WorkerDir,
@@ -65,11 +75,14 @@ impl Worker {
         let dir = WorkerDir::open()?;
         let socket = dir.path().join("worker.sock");
         let file = dir.path().join("worker.json");
+        let spec = cfg.model_family.spec();
         let mut model = json!({
-            "id":"higgs", "path":cfg.model, "family":"higgs_audio_tts",
+            "id":spec.id, "path":cfg.model, "family":spec.worker_family,
             "task":"tts", "mode":"streaming", "device":runtime.device.index,
         });
-        if let Some(voices) = voices {
+        if cfg.model_family == Family::Higgs
+            && let Some(voices) = voices
+        {
             model["voice_presets"] = json!(voices.presets);
             model["default_voice_preset"] = json!(voices.default_voice);
         }
@@ -78,18 +91,32 @@ impl Worker {
             "backend":runtime.backend, "lazy_load":false, "models":[model]
         });
         fs::write(&file, serde_json::to_vec(&settings)?)?;
-        let mut process = runtime
-            .command()?
+        let mut command = runtime.command()?;
+        if cfg.model_family == Family::Kokoro
+            && std::env::var_os("AUDIOCPP_MECAB_LIBRARY").is_none()
+            && let Some(path) = crate::language::private_mecab()
+        {
+            command.env("AUDIOCPP_MECAB_LIBRARY", path);
+        }
+        let mut process = command
             .args(["--no-ui", "--config"])
             .arg(file)
             .stdout(Stdio::null())
             .spawn()
             .context("start audiocpp_server")?;
+        // Higgs on CPU can take longer than two minutes to create a reference.
+        let speech_timeout = if runtime.backend == crate::backend::Backend::Cpu
+            && cfg.model_family == Family::Higgs
+        {
+            600
+        } else {
+            120
+        };
         let client = Client::builder()
             .unix_socket(socket.clone())
             .redirect(Policy::none())
             .no_proxy()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(speech_timeout))
             .build()?;
         timeout(Duration::from_secs(120), async {
             loop {
@@ -112,7 +139,7 @@ impl Worker {
                         .error_for_status()?
                         .json()
                         .await?;
-                    check_device(&models, runtime.device.index)?;
+                    check_device(&models, runtime.device.index, cfg.model_family)?;
                     return Ok::<(), anyhow::Error>(());
                 }
                 sleep(Duration::from_millis(20)).await;
@@ -123,8 +150,57 @@ impl Worker {
         Ok(Self {
             process,
             client,
+            family: cfg.model_family,
+            kokoro_voice: cfg.kokoro_voice.clone(),
             _dir: dir,
         })
+    }
+
+    pub fn peak_rss_kib(&self) -> Option<u64> {
+        let pid = self.process.id()?;
+        let data = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        data.lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    pub async fn warmup(&self) -> Result<()> {
+        let (text, message) = match self.family {
+            Family::Higgs => ("Ready.", "warm up Higgs"),
+            Family::Kokoro => (
+                crate::voices::sample(&self.kokoro_voice)?.1,
+                "warm up Kokoro (check the voice and required language data, including eSpeak NG)",
+            ),
+        };
+        // Events::finish checks the generated PCM for a non-silent signal.
+        self.synthesize(text, None, 42, |_| Ok(()))
+            .await
+            .context(message)?;
+        Ok(())
+    }
+
+    pub async fn check_languages(&self, cfg: &Config) -> Result<()> {
+        for code in &cfg.languages {
+            let voice = match self.family {
+                Family::Kokoro => {
+                    let id = cfg.voice_for(code)?;
+                    // Warmup already checked the default voice.
+                    if id == self.kokoro_voice {
+                        continue;
+                    }
+                    Some(id)
+                }
+                Family::Higgs if code.starts_with("en-") => continue,
+                Family::Higgs => None,
+            };
+            eprintln!("Testing speech for {code}");
+            self.synthesize(crate::language::sample(code)?, voice, 42, |_| Ok(()))
+                .await.with_context(|| format!("Speech test for {code} failed. Check the selected voice and its language resources."))?;
+        }
+        Ok(())
     }
 
     pub async fn stop(mut self) -> Result<()> {
@@ -150,10 +226,23 @@ impl Worker {
             .context("missing speech")
     }
 
+    pub fn diagnostic_voice(&self) -> Option<&str> {
+        // Cached messages have English scripts even for a non-English default.
+        (self.family == Family::Kokoro
+            && !matches!(self.kokoro_voice.as_bytes().first(), Some(b'a' | b'b')))
+        .then_some("af_heart")
+    }
+
     /// A detail is private until its complete duration has been checked.
     pub async fn detail(&self, text: &str, max_frames: usize) -> Result<Option<Clip>> {
-        self.stream(text, None, 42, |_| Ok(()), Some(max_frames))
-            .await
+        self.stream(
+            text,
+            self.diagnostic_voice(),
+            42,
+            |_| Ok(()),
+            Some(max_frames),
+        )
+        .await
     }
 
     async fn stream(
@@ -165,11 +254,19 @@ impl Worker {
         limit: Option<usize>,
     ) -> Result<Option<Clip>> {
         let mut body = json!({
-            "model":"higgs", "input":text, "stream_format":"sse", "response_format":"pcm",
-            "options":{"seed":seed,"max_tokens":768,"stream_frames_per_event":8}
+            "model":self.family.spec().id, "input":text, "stream_format":"sse", "response_format":"pcm"
         });
-        if let Some(name) = voice {
-            body["voice"] = json!(name);
+        match self.family {
+            Family::Higgs => {
+                body["options"] = json!({"seed":seed,"max_tokens":768,"stream_frames_per_event":8});
+                if let Some(name) = voice {
+                    body["voice"] = json!(name);
+                }
+            }
+            Family::Kokoro => {
+                // The voice prefix selects the language in audio.cpp.
+                body["voice"] = json!(voice.unwrap_or(&self.kokoro_voice));
+            }
         }
         let start = Instant::now();
         let mut response = self
@@ -233,18 +330,20 @@ fn within_limit(buffered: usize, incoming: usize, limit: Option<usize>) -> Resul
     Ok(limit.is_none_or(|frames| (buffered + incoming) / 2 <= frames))
 }
 
-fn check_device(models: &Value, index: u32) -> Result<()> {
+fn check_device(models: &Value, index: u32, family: Family) -> Result<()> {
+    let spec = family.spec();
     let model = models["data"]
         .as_array()
-        .and_then(|models| models.iter().find(|m| m["id"] == "higgs"))
-        .context("worker did not register Higgs")?;
+        .and_then(|models| models.iter().find(|m| m["id"] == spec.id))
+        .with_context(|| format!("worker did not register {}", spec.id))?;
     ensure!(
-        model["family"] == "higgs_audio_tts" && model["task"] == "tts",
-        "expected the 24 kHz Higgs TTS worker"
+        model["family"] == spec.worker_family && model["task"] == "tts",
+        "expected {} TTS worker",
+        spec.id
     );
     ensure!(
         model["device"] == index,
-        "Higgs requested GPU {index}, worker reported {}",
+        "requested device {index}, worker reported {}",
         model["device"]
     );
     Ok(())
@@ -269,8 +368,14 @@ impl Events {
 
     fn feed(&mut self, data: &[u8], mut emit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
         for part in data.split_inclusive(|&b| b == b'\n') {
+            // A single Kokoro event can contain the full text segment. Bound
+            // its base64 payload by the decoded clip limit plus JSON framing.
+            const MAX_EVENT: usize = (audio::MAX_MS * audio::BYTES_PER_MS).div_ceil(3) * 4 + 4096;
+            ensure!(
+                part.len() <= MAX_EVENT - self.partial.len(),
+                "worker event too large"
+            );
             self.partial.extend_from_slice(part);
-            ensure!(self.partial.len() <= 1_048_576, "worker event too large");
             if !part.ends_with(b"\n") {
                 continue;
             }
@@ -308,11 +413,11 @@ mod tests {
     #[test]
     fn verifies_gpu_index_on_the_registered_model() {
         let mut models = json!({"data":[{"id":"other","device":0},{"id":"higgs","device":1,"family":"higgs_audio_tts","task":"tts"}]});
-        assert!(check_device(&models, 1).is_ok());
-        assert!(check_device(&models, 0).is_err());
-        assert!(check_device(&json!({"data":[]}), 0).is_err());
+        assert!(check_device(&models, 1, Family::Higgs).is_ok());
+        assert!(check_device(&models, 0, Family::Higgs).is_err());
+        assert!(check_device(&json!({"data":[]}), 0, Family::Higgs).is_err());
         models["data"][1]["family"] = json!("other");
-        assert!(check_device(&models, 1).is_err());
+        assert!(check_device(&models, 1, Family::Higgs).is_err());
     }
 
     #[test]
@@ -350,6 +455,21 @@ mod tests {
         assert!(decode(&[], false).is_err());
         assert!(decode(&["AQI="], false).is_err());
         assert!(decode(&["AQI="], true).is_ok());
+    }
+
+    #[test]
+    fn accepts_a_long_kokoro_chunk_but_bounds_unterminated_events() -> Result<()> {
+        let bytes = vec![1; audio::BYTES_PER_MS * 20000];
+        let row = json!({"type":"speech.audio.delta","audio":STANDARD.encode(&bytes)});
+        let mut events = Events::default();
+        let mut decoded = Vec::new();
+        events.feed(format!("data: {row}\n").as_bytes(), |data| {
+            decoded.extend_from_slice(data);
+            Ok(())
+        })?;
+        assert_eq!(decoded, bytes);
+        assert!(events.feed(&vec![0; 4 * 1024 * 1024], |_| Ok(())).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,14 +1,13 @@
 use super::*;
 use crate::{
-    Config,
+    Config, Family,
     backend::{Mode, Runtime},
+    language, model,
 };
 use std::os::unix::fs::MetadataExt;
 
 const AUDIO: &str = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic";
-const WEIGHTS: &str = "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/3992b70f14da9eea86d85097c0105619177096c2/Higgs-Audio-v3-TTS-4B-GGUF";
-const WEIGHTS_HASH: &str = "cfa5cc01adcd199dfcf1baf0f610aa474cda83418fd1802aa6defa82d956a0e4";
-const WEIGHTS_SIZE: u64 = 5_095_359_136;
+const WEIGHTS: &str = "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/3992b70f14da9eea86d85097c0105619177096c2";
 
 fn space(dir: &Path, needed: u64) -> Result<()> {
     let stat = rustix::fs::statvfs(dir)?;
@@ -162,7 +161,10 @@ fn worker(m: &mut Manifest, cuda: bool) -> Result<PathBuf> {
     let name = if cuda { "cuda" } else { "vulkan" };
     let dest = m.paths.data.join("engines").join(name);
     let exe = dest.join("audiocpp_server");
-    if ready(m, &dest, "audiocpp_server", Kind::Worker)? {
+    if ready(m, &dest, "audiocpp_server", Kind::Worker)?
+        && m.files
+            .contains_key(&dest.join("model_specs/kokoro_tts.json"))
+    {
         return Ok(exe);
     }
     let data = m.paths.data.clone();
@@ -192,6 +194,7 @@ fn worker(m: &mut Manifest, cuda: bool) -> Result<PathBuf> {
         "./audiocpp_server",
         "./LICENSE",
         "./model_specs/higgs_audio_tts.json",
+        "./model_specs/kokoro_tts.json",
     ];
     if cuda {
         let worker = fetch(
@@ -235,6 +238,7 @@ fn worker(m: &mut Manifest, cuda: bool) -> Result<PathBuf> {
                 files[0],
                 files[1],
                 files[2],
+                files[3],
                 "./libggml*.so*",
             ],
         )?;
@@ -267,13 +271,67 @@ fn importer(m: &mut Manifest) -> Result<()> {
     publish(m, stage.path(), &dest, Kind::Import)
 }
 
-fn weights(m: &mut Manifest, selected: Option<PathBuf>) -> Result<PathBuf> {
+// Keep the Japanese runtime private to this installation. Never install a
+// system package or modify the library search path of the shell.
+fn mecab(m: &mut Manifest) -> Result<()> {
+    let data = m.paths.data.clone();
+    let library = data.join(language::MECAB);
+    let dest = library.parent().unwrap();
+    if ready(m, dest, "libmecab.so.2", Kind::Worker)?
+        || (!m.files.keys().any(|p| p.starts_with(dest)) && language::has_mecab())
+    {
+        return Ok(());
+    }
+    language::check_mecab_download()?;
+    let downloads = m.paths.cache.join("downloads");
+    m.mkdir(&downloads)?;
+    let archive = downloads.join(format!("{}-mecab.part", m.installation_id));
+    download(
+        m,
+        &archive,
+        "https://archive.ubuntu.com/ubuntu/pool/main/m/mecab/libmecab2_0.996-15.1build4_amd64.deb",
+        "874c7edd552e2532a46729749bbda2bd8b0f06da4d245f26ee82932b940ed8cf",
+        205_152,
+    )
+    .context("download MeCab or install libmecab2 and retry")?;
+    m.mkdir(&data)?;
+    let temp = tempfile::tempdir_in(&data)?;
+    let extracted = temp.path().join("package");
+    checked(
+        Command::new("dpkg-deb")
+            .arg("-x")
+            .arg(&archive)
+            .arg(&extracted),
+    )?;
+    let stage = temp.path().join("mecab");
+    fs::create_dir(&stage)?;
+    fs::rename(
+        extracted.join("usr/lib/x86_64-linux-gnu/libmecab.so.2.0.0"),
+        stage.join("libmecab.so.2"),
+    )?;
+    fs::rename(
+        extracted.join("usr/share/doc/libmecab2/copyright"),
+        stage.join("copyright"),
+    )?;
+    publish(m, &stage, dest, Kind::Worker)?;
+    m.files[&archive].remove(&archive)?;
+    m.files.remove(&archive);
+    m.save()
+}
+
+fn weights(
+    m: &mut Manifest,
+    selected: Option<PathBuf>,
+    family: Family,
+    spec: &model::Model,
+) -> Result<PathBuf> {
     let dir = m.models_dir.clone();
-    let path = dir.join(MODEL);
+    let path = dir.join(spec.file);
     if let Some(existing) = selected
         && (existing != path || !absent(&existing)?)
     {
         crate::doctor::model_file(&existing)?;
+        family.check(&existing)?;
         if let Some(e) = m.files.get(&existing) {
             e.check(&existing)?;
         }
@@ -282,18 +340,26 @@ fn weights(m: &mut Manifest, selected: Option<PathBuf>) -> Result<PathBuf> {
     m.mkdir(&dir)?;
     if !absent(&path)? {
         ensure!(
-            hash(&path)? == WEIGHTS_HASH,
+            hash(&path)? == spec.sha256,
             "{} does not match the pinned weights, refusing to overwrite",
             path.display()
         );
     } else {
-        let part = dir.join(format!(".kirika-{}.part", m.installation_id));
+        // Preserve the old Higgs partial path so interrupted upgrades resume safely.
+        let suffix = if spec.file == MULTILINGUAL_FILE {
+            "-multilingual"
+        } else if family == Family::Kokoro {
+            "-kokoro"
+        } else {
+            ""
+        };
+        let part = dir.join(format!(".kirika-{}{suffix}.part", m.installation_id));
         download(
             m,
             &part,
-            &format!("{WEIGHTS}/{MODEL}"),
-            WEIGHTS_HASH,
-            WEIGHTS_SIZE,
+            &format!("{WEIGHTS}/{}/{}", spec.directory, spec.file),
+            spec.sha256,
+            spec.size,
         )?;
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         renameat_with(CWD, &part, CWD, &path, RenameFlags::NOREPLACE)?;
@@ -312,44 +378,19 @@ pub fn saved(p: &Paths) -> Result<Option<Config>> {
     Ok(Some(toml::from_str(&fs::read_to_string(file)?)?))
 }
 
-pub async fn prepare(m: &mut Manifest, cli: &Cli) -> Result<Config> {
-    let Action::Setup(o) = &cli.command else {
-        unreachable!()
-    };
+pub async fn prepare(m: &mut Manifest, plan: selection::Plan) -> Result<Config> {
     let _worker = worker_lock(&m.paths)?;
-    let saved = saved(&m.paths)?;
-    let mut cfg = saved.unwrap_or_else(|| Config {
-        backend: Mode::Auto,
-        engine: None,
-        cuda_engine: None,
-        vulkan_engine: None,
-        device: None,
-        voice_dir: m.paths.data.join("voices/test"),
-        model: PathBuf::new(),
-    });
-    if let Some(mode) = cli.backend {
-        cfg.backend = mode;
-    }
-    if let Some(d) = &cli.device {
-        cfg.device = (d != "auto").then(|| d.clone());
-    }
-    let explicit = o.model.clone().or_else(|| {
-        if o.models_dir.is_none() {
-            variable("KIRIKA_MODEL")
-        } else {
-            None
-        }
-    });
-    let selected = if let Some(path) = explicit {
-        crate::doctor::model_file(&path)?;
-        Some(path)
-    } else if o.models_dir.is_some() || variable("KIRIKA_MODELS_DIR").is_some() {
-        None
-    } else if !cfg.model.as_os_str().is_empty() {
-        Some(cfg.model.clone())
-    } else {
-        m.model.clone()
-    };
+    let selection::Plan {
+        mut cfg,
+        mut selected,
+        mut spec,
+        recommended,
+        interactive,
+    } = plan;
+    let mode = cfg
+        .backend
+        .effective(cfg.model_family, cfg.device.as_deref())?;
+    let auto_gpu = matches!(mode, Mode::Auto | Mode::Gpu);
     if !m.headless {
         checked(Command::new("pw-play").arg("--version"))?;
         checked(
@@ -359,19 +400,15 @@ pub async fn prepare(m: &mut Manifest, cli: &Cli) -> Result<Config> {
         )
         .context("no active PipeWire sink, use --headless for a server")?;
     }
-    if let Some(path) = &o.engine {
-        cfg.engine = Some(path.canonicalize()?);
-        cfg.cuda_engine = cfg.engine.clone();
-        cfg.vulkan_engine = cfg.engine.clone();
-    }
     if cfg.engine.is_none() {
-        let nvidia = Command::new("nvidia-smi")
-            .arg("-L")
-            .output()
-            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
-        let want_cuda = cfg.backend == Mode::Cuda || cfg.backend == Mode::Auto && nvidia;
+        let want_cuda = mode == Mode::Cuda
+            || auto_gpu
+                && Command::new("nvidia-smi")
+                    .arg("-L")
+                    .output()
+                    .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
         for cuda in [true, false] {
-            if (cuda && !want_cuda) || (!cuda && cfg.backend == Mode::Cuda) {
+            if (cuda && !want_cuda) || (!cuda && mode == Mode::Cuda) {
                 continue;
             }
             let slot = if cuda {
@@ -393,7 +430,7 @@ pub async fn prepare(m: &mut Manifest, cli: &Cli) -> Result<Config> {
             {
                 match worker(m, cuda) {
                     Ok(path) => *slot = Some(path),
-                    Err(e) if cfg.backend == Mode::Auto && slot.is_none() => {
+                    Err(e) if auto_gpu && slot.is_none() => {
                         eprintln!(
                             "{} worker unavailable ({e:#})",
                             if cuda { "CUDA" } else { "Vulkan" }
@@ -410,30 +447,57 @@ pub async fn prepare(m: &mut Manifest, cli: &Cli) -> Result<Config> {
     );
     // Probe real hardware before paying the cost of the model download.
     let runtime = Runtime::resolve(&cfg).await?;
-    if runtime.device.nvidia()
-        && let Some(pci) = &runtime.device.pci_bus_id
-        && let Ok(out) = Command::new("nvidia-smi")
-            .args([
-                "-i",
-                pci,
-                "--query-gpu=memory.total",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
-        && out.status.success()
-        && let Ok(mib) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>()
-    {
-        ensure!(
-            mib * 1_048_576 >= WEIGHTS_SIZE || selected.is_some(),
-            "insufficient VRAM for Q8 ({mib} MiB)"
-        );
-        if mib < 6144 {
-            eprintln!("Warning: only {mib} MiB of VRAM, the Q8 model may not fit");
+    if mode != Mode::Cpu {
+        let budget = selection::verified_budget(&runtime);
+        if recommended
+            && cfg.model_family == Family::Higgs
+            && selection::recommend(mode, budget) != Family::Higgs
+        {
+            cfg.model_family = Family::Kokoro;
+            cfg.check_languages()?;
+            let light = if cfg.needs_japanese() {
+                language::check_mecab_download()?;
+                eprintln!("Japanese also needs MeCab (205 KB if missing).");
+                &model::MULTILINGUAL
+            } else {
+                Family::Kokoro.spec()
+            };
+            eprintln!("The verified GPU no longer meets the Higgs recommendation.");
+            ensure!(
+                interactive
+                    && confirm(&format!(
+                        "Switch to {} ({} MB if downloaded, {})?",
+                        light.description,
+                        light.size.div_ceil(1_000_000),
+                        light.license
+                    ))?,
+                "Rerun setup or choose --model-family kokoro --backend cpu"
+            );
+            spec = light;
+            selected = None;
+            Runtime::resolve(&cfg).await?;
+        } else if let Some(memory) = budget {
+            ensure!(
+                selected.is_some() || memory.total.saturating_mul(1 << 20) >= spec.size,
+                "insufficient VRAM for {} ({} MiB). Try --model-family kokoro --backend cpu",
+                cfg.model_family.spec().id,
+                memory.total
+            );
+            if cfg.model_family == Family::Higgs
+                && selection::recommend(mode, budget) != Family::Higgs
+            {
+                eprintln!("Warning: Higgs may not fit ({} MiB free)", memory.free);
+            }
+        } else {
+            eprintln!(
+                "Warning: cannot verify dedicated GPU memory. Synthesis will be tested during initialization."
+            );
         }
     }
-    cfg.model = weights(m, selected)?;
-    m.model = Some(cfg.model.clone());
-    m.save()?;
+    if cfg.needs_japanese() {
+        mecab(m)?;
+    }
+    cfg.model = weights(m, selected, cfg.model_family, spec)?;
     if m.with_import {
         importer(m)?;
     }
@@ -449,7 +513,7 @@ pub async fn prepare(m: &mut Manifest, cli: &Cli) -> Result<Config> {
     Ok(cfg)
 }
 
-pub fn initialize(m: &Manifest, cfg: Config) -> Result<()> {
+pub fn initialize(m: &Manifest, cfg: &Config) -> Result<()> {
     let child = || {
         let mut cmd = Command::new(&m.paths.executable);
         cmd.env_remove("KIRIKA_MODEL")
@@ -461,16 +525,30 @@ pub fn initialize(m: &Manifest, cfg: Config) -> Result<()> {
     };
     let mut init = child();
     init.arg("init")
+        .arg("--check-installation")
+        .arg(if m.headless { "headless" } else { "desktop" })
+        .arg("--languages")
+        .arg(cfg.languages.join(","))
+        .arg("--model-family")
+        .arg(cfg.model_family.spec().id)
         .arg("--model")
         .arg(&cfg.model)
         .arg("--backend")
         .arg(match cfg.backend {
             Mode::Auto => "auto",
+            Mode::Cpu => "cpu",
+            Mode::Gpu => "gpu",
             Mode::Cuda => "cuda",
             Mode::Vulkan => "vulkan",
         })
         .arg("--device")
         .arg(cfg.device.as_deref().unwrap_or("auto"));
+    if cfg.model_family == Family::Kokoro {
+        for lang in &cfg.languages {
+            init.arg("--language-voice")
+                .arg(format!("{lang}={}", cfg.voice_for(lang)?));
+        }
+    }
     for (key, value) in [
         ("--engine", &cfg.engine),
         ("--cuda-engine", &cfg.cuda_engine),
@@ -480,11 +558,5 @@ pub fn initialize(m: &Manifest, cfg: Config) -> Result<()> {
             init.arg(key).arg(path);
         }
     }
-    checked(&mut init).context("initialize local voice")?;
-    let mut doctor = child();
-    doctor.args(["doctor", "--local-only"]);
-    if m.headless {
-        doctor.arg("--headless");
-    }
-    checked(&mut doctor)
+    checked(&mut init).context("initialize and validate local speech")
 }

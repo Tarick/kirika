@@ -4,6 +4,8 @@ mod desktop;
 mod integrations;
 mod manifest;
 mod migrate;
+#[cfg(feature = "server")]
+mod selection;
 
 use crate::{
     Action, Cli,
@@ -21,12 +23,16 @@ use std::{
     process::Command,
 };
 
-const MODEL: &str = "higgs-audio-v3-tts-4b-q8_0.gguf";
+use crate::model::{HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE};
 
 #[derive(Args, Default)]
 pub struct Options {
+    #[cfg(feature = "server")]
+    #[command(flatten)]
+    languages: crate::language::LanguageOptions,
     /// Install CLI and MCP only, skipping local inference.
     #[arg(long,conflicts_with_all=["headless","with_import","engine","systemd","model"])]
+    #[cfg_attr(feature = "server", arg(conflicts_with_all=["languages","add_language","language_voice"]))]
     client: bool,
     /// Prepare local inference without a desktop audio session.
     #[arg(long)]
@@ -37,6 +43,10 @@ pub struct Options {
     /// Store GGUF downloads here. Existing files remain user-owned.
     #[arg(long, value_name = "DIR")]
     models_dir: Option<PathBuf>,
+    /// Choose the speech model. Auto recomputes the hardware recommendation.
+    #[cfg(feature = "server")]
+    #[arg(long,value_enum,conflicts_with_all=["client","move_home","move_models"])]
+    model_family: Option<selection::Choice>,
     /// Use an existing GGUF file in place.
     #[arg(long)]
     model: Option<PathBuf>,
@@ -114,6 +124,10 @@ pub fn wizard(cli: &mut Cli) -> Result<()> {
         "use --yes for noninteractive setup"
     );
     eprintln!("Kirika • Linux setup");
+    #[cfg(feature = "server")]
+    if !o.languages.add_language.is_empty() {
+        return Ok(());
+    }
     if cfg!(feature = "server") && !o.client && !o.headless {
         match prompt("Install [d]esktop, [c]lient or [h]eadless server? [d]")?.as_str() {
             "c" | "client" => o.client = true,
@@ -133,17 +147,6 @@ pub fn wizard(cli: &mut Cli) -> Result<()> {
         o.portable = confirm("Portable installation without shortcuts or integrations?")?;
     }
     if cfg!(feature = "server") && !o.client {
-        #[cfg(feature = "server")]
-        if cli.backend.is_none() {
-            use clap::ValueEnum;
-            let choice =
-                prompt("GPU backend [auto/cuda/vulkan] (Enter keeps the current setting)")?;
-            if !choice.is_empty() {
-                cli.backend = Some(
-                    crate::backend::Mode::from_str(&choice, true).map_err(anyhow::Error::msg)?,
-                );
-            }
-        }
         if o.model.is_none() && o.models_dir.is_none() && env::var_os("KIRIKA_MODEL").is_none() {
             let choice = prompt("Models directory or existing GGUF file (Enter keeps default)")?;
             if !choice.is_empty() {
@@ -155,7 +158,7 @@ pub fn wizard(cli: &mut Cli) -> Result<()> {
                 }
             }
         }
-        o.with_import = o.with_import || confirm("Include offline voice import tools?")?;
+        o.with_import = o.with_import || confirm("Include offline voice import tools for Higgs?")?;
         if !o.portable {
             o.systemd = o.systemd || confirm("Start the service at login?")?;
         }
@@ -203,7 +206,12 @@ pub fn show(json: bool) -> Result<()> {
     let model = fs::read_to_string(p.config.join("config.toml"))
         .ok()
         .and_then(|t| toml::from_str::<crate::Config>(&t).ok())
-        .map(|c| c.model)
+        .map(|c| {
+            info["model_family"] = serde_json::json!(c.model_family);
+            info["languages"] = serde_json::json!(c.languages);
+            info["backend"] = serde_json::json!(c.backend);
+            c.model
+        })
         .or(model);
     let mut model = model;
     if variable("KIRIKA_MODELS_DIR").is_some()
@@ -286,6 +294,13 @@ pub async fn run(cli: Cli) -> Result<()> {
     let p = Paths::current()?;
     preflight(&p)?;
     if o.move_home.is_some() || o.move_models.is_some() {
+        #[cfg(feature = "server")]
+        ensure!(
+            o.languages.languages.is_empty()
+                && o.languages.add_language.is_empty()
+                && o.languages.language_voice.is_empty(),
+            "Change languages separately from moving the installation"
+        );
         return migrate::relocate(&p, o);
     }
     ensure!(
@@ -295,8 +310,14 @@ pub async fn run(cli: Cli) -> Result<()> {
     let client = o.client || !cfg!(feature = "server");
     #[cfg(feature = "server")]
     ensure!(
-        !client || (cli.backend.is_none() && cli.device.is_none()),
-        "GPU options require local inference"
+        !client
+            || (cli.backend.is_none()
+                && cli.device.is_none()
+                && o.model_family.is_none()
+                && o.languages.languages.is_empty()
+                && o.languages.add_language.is_empty()
+                && o.languages.language_voice.is_empty()),
+        "inference options require local inference"
     );
     ensure!(
         !client
@@ -339,15 +360,13 @@ pub async fn run(cli: Cli) -> Result<()> {
         initial.models_dir = dir;
     }
     eprintln!("Executable  {}", p.executable.display());
-    if !client {
+    #[cfg(feature = "server")]
+    let plan = if client {
+        None
+    } else {
         eprintln!("Models      {}", initial.models_dir.display());
-        eprintln!(
-            "Higgs Audio v3 Q8 • 5.1 GB if downloaded. Review https://huggingface.co/bosonai/higgs-tts-3-4b/blob/main/LICENSE"
-        );
-    }
-    if let Some(model) = o.model.as_ref() {
-        eprintln!("Using existing model {}", model.display());
-    }
+        Some(selection::choose(&initial, &cli, o).await?)
+    };
     if o.systemd {
         eprintln!("Enable systemd login service");
     }
@@ -391,7 +410,13 @@ pub async fn run(cli: Cli) -> Result<()> {
     integrations::shortcut(&mut m)?;
     drop(_idle);
     drop(guard);
-    provision(&p, &cli).await?;
+    provision(
+        &p,
+        &cli,
+        #[cfg(feature = "server")]
+        plan,
+    )
+    .await?;
     let _guard = Manifest::lock(&p)?;
     let mut m = Manifest::load(&p)?;
     integrations::install(&mut m, o)?;
@@ -415,7 +440,11 @@ pub async fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-async fn provision(p: &Paths, cli: &Cli) -> Result<()> {
+async fn provision(
+    p: &Paths,
+    cli: &Cli,
+    #[cfg(feature = "server")] plan: Option<selection::Plan>,
+) -> Result<()> {
     let _guard = Manifest::lock(p)?;
     let m = Manifest::load(p)?;
     if m.client {
@@ -433,9 +462,22 @@ async fn provision(p: &Paths, cli: &Cli) -> Result<()> {
     #[cfg(feature = "server")]
     {
         let mut m = m;
-        let cfg = desktop::prepare(&mut m, cli).await?;
+        let plan = match plan {
+            Some(p) => p,
+            None => {
+                let Action::Setup(o) = &cli.command else {
+                    unreachable!()
+                };
+                selection::choose(&m, cli, o).await?
+            }
+        };
+        let cfg = desktop::prepare(&mut m, plan).await?;
         drop(_guard);
-        desktop::initialize(&m, cfg)?;
+        desktop::initialize(&m, &cfg)?;
+        let _guard = Manifest::lock(p)?;
+        let mut m = Manifest::load(p)?;
+        m.model = Some(cfg.model);
+        m.save()?;
         Ok(())
     }
     #[cfg(not(feature = "server"))]
@@ -463,7 +505,13 @@ pub async fn repair() -> Result<()> {
     integrations::shortcut(&mut m)?;
     drop(guard);
     let cli = <Cli as clap::Parser>::parse_from(["kirika", "setup", "--yes"]);
-    provision(&p, &cli).await?;
+    provision(
+        &p,
+        &cli,
+        #[cfg(feature = "server")]
+        None,
+    )
+    .await?;
     let _guard = Manifest::lock(&p)?;
     let mut m = Manifest::load(&p)?;
     integrations::restore(&mut m)?;

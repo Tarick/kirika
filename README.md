@@ -2,19 +2,19 @@
 
 Kirika turns text notifications into speech on a Linux desktop. A build script can post “All twelve tests passed.” over HTTP, or Codex and Claude Code can call the `speak` tool when they need your attention. Sound plays on the machine running `kirika serve` by default. [Choose where to listen](#choose-where-to-listen) to hear speech on your laptop or on both machines.
 
-Kirika is written in Rust. It keeps one local **Higgs Audio v3 TTS 4B** worker warm on CUDA or Vulkan and streams audio to PipeWire. Each notification can [select a named voice and adjust its delivery](#voices-and-delivery). The same voice can speak [multiple languages](https://huggingface.co/bosonai/higgs-tts-3-4b#supported-languages). You can [import existing recordings](#import-recordings) or generate a reusable synthetic reference locally. No training or cloud speech API is required.
+Kirika is written in Rust and keeps one local audio.cpp worker warm. Choose **Kokoro 82M** for lightweight CPU or GPU speech with up to 54 built-in voices, or **Higgs Audio v3 4B** for [multilingual speech](https://huggingface.co/bosonai/higgs-tts-3-4b#supported-languages), [expressive delivery](#voices-and-delivery) and [voice cloning](#import-recordings). Speech streams to PipeWire. No training or cloud speech API is required.
 
 ```text
 Codex / Claude Code ── kirika mcp ──────┐
-Scripts / curl / kirika speak --http ───┴─ HTTP ─→ kirika serve ─→ Higgs ─→ PipeWire
-                                                     one queue     one GPU worker
+Scripts / curl / kirika speak --http ───┴─ HTTP ─→ kirika serve ─→ audio.cpp ─→ PipeWire
+                                                     one queue     one worker
 ```
 
 [Try it silently](#try-it-without-a-gpu) · [Build the laptop client](#build-the-client-only-binary) · [Install on Linux](#install-on-linux) · [Run the server](#run-the-http-service) · [HTTP API](#send-http-json-directly) · [Connect agents](#connect-codex-and-claude-code) · [Start at login](#optional-systemd-startup)
 
 ## Install on Linux
 
-Run setup as the user who will run Kirika. Choose **Desktop** for local speech, **Headless** for a GPU server without speakers, or **Client** to connect to another machine. A client needs no GPU, workers or model weights.
+Run setup as the user who will run Kirika. Choose **Desktop** for local speech, **Headless** for a server without speakers, or **Client** to connect to another machine. A client needs no GPU, workers or model weights.
 
 From a checkout, run the wizard with Rust and a C compiler installed.
 
@@ -40,11 +40,11 @@ The release workflow targets Linux x86-64 for desktop and client builds, plus AR
 
 ### First run
 
-- **Desktop** needs a [supported GPU](#choose-the-gpu) and drivers, curl, GNU tar, gzip, PipeWire utilities and WirePlumber. The CUDA installer also uses `dpkg-deb` to extract NVIDIA libraries locally. Automatic worker downloads target Linux x86-64. Use `--engine /path/to/audiocpp_server` for an existing worker.
+- **Desktop** needs a [CPU or supported GPU](#choose-a-model-and-hardware), curl, GNU tar, gzip, PipeWire utilities and WirePlumber. The CUDA installer also uses `dpkg-deb` to extract NVIDIA libraries locally. Automatic worker downloads target Linux x86-64. Use `--engine /path/to/audiocpp_server` for an existing worker.
 - **Headless** skips desktop audio checks. Choose [client playback](#choose-where-to-listen). The service listens on loopback until you explicitly [configure network access](#listen-on-all-ipv4-interfaces).
 - **Client** needs the [server address and a private token file](#configure-the-laptop). Install `pw-play` to play on the client.
 
-Setup checks GPU availability before fetching the 5.1 GB Q8 model. Allow additional space for workers, temporary archives and optional voice analysis tools. Review [Boson’s model license](https://huggingface.co/bosonai/higgs-tts-3-4b/blob/main/LICENSE) before downloading. Rerun the same setup command to resume an interrupted model or worker download.
+Setup [recommends a model and hardware](#choose-a-model-and-hardware) and checks the worker before downloading weights. Allow additional space for workers, temporary archives and optional voice analysis tools. Review the [Kokoro model card](https://huggingface.co/hexgrad/Kokoro-82M) or [Higgs license](https://huggingface.co/bosonai/higgs-tts-3-4b/blob/main/LICENSE) before downloading. Rerun the same command to resume interrupted downloads.
 
 The default executable is `~/.local/bin/kirika`. Add `~/.local/bin` to your `PATH` if necessary. The examples below use `kirika` for the installed binary. In the source examples further down, substitute it for `./target/release/kirika`.
 
@@ -53,6 +53,56 @@ If you skipped automatic startup, run `kirika serve` on the desktop or `kirika s
 ```sh
 kirika status
 kirika speak --http "Installation completed."
+```
+
+### Choose a model and hardware
+
+Choose the [languages](#choose-speech-languages) you want during setup. For languages supported by both models, fresh installations use the hardware recommendations below. Choose `model`, `hardware`, `languages` or `voices` to adjust the recommendation. Choose `detect` to clear previous choices and recompute both. Enter keeps the displayed choices. Setup tests speech silently before saving the configuration.
+
+| Hardware | Default model | Default execution |
+| --- | --- | --- |
+| One selected dedicated GPU with at least 8 GiB total and 6 GiB free | Higgs Q8 (5.1 GB) | GPU |
+| Smaller GPU, shared or unknown memory, or no detected GPU | Kokoro Q8 (190 MB, or 933 MB with Japanese) | CPU |
+| Explicit CPU request on a fresh installation | Kokoro Q8 | CPU |
+| Explicit GPU request below the Higgs budget | Kokoro Q8 | GPU |
+
+For a 4 GB laptop, try the first command. Each line below is a separate setup choice.
+
+```sh
+kirika setup --model-family kokoro --backend cpu
+kirika setup --model-family kokoro --backend gpu
+kirika setup --model-family higgs --backend cuda
+kirika setup --model-family higgs --backend vulkan
+kirika setup --model-family auto --backend auto --device auto --yes
+```
+
+- **CPU** uses system RAM. Kokoro uses the portable worker and needs eSpeak NG language data for English and several other languages. See the [audio.cpp language requirements](https://github.com/0xShug0/audio.cpp/blob/main/docs/models/kokoro_tts.md#runtime-resources). On an i5-10400F a short English notification took about 1.1 seconds with Kokoro. Explicit `--model-family higgs --backend cpu` works but needs several GiB of RAM and can take minutes to initialize. A two-second clip took about 24 seconds to generate on that CPU.
+- **GPU** requires a physical GPU. `gpu` tries CUDA and then Vulkan. Use `cuda` or `vulkan` to require one API. See [device selection](#choose-the-gpu) for multiple cards.
+- **Automatic** picks the model during setup. At runtime `--backend auto` uses the GPU for Higgs and the CPU for Kokoro unless a GPU device is selected. A startup failure never triggers a second model download. CPU and GPU are separate modes without partial offloading.
+- **Switching** retains previous settings for omitted choices, including the model on older Higgs installations. Specify both flags to change both. Setup keeps previously downloaded models and Higgs recordings. For an external GGUF pass `--model /path/to/file.gguf` when switching back. Recent audio.cpp GGUFs identify their family. For ambiguous files supply `--model-family` as well.
+- **Verification** is available through `kirika paths --json`, `kirika doctor --local-only` and, while serving, `kirika status`. Live status includes `model_family`, `requested_backend`, `backend`, `device` and `default_voice`. Model selection lives on the server. HTTP and MCP clients use its active model.
+
+### Choose speech languages
+
+Enter language codes separated by commas, with the default first. For English and Japanese on a CPU, use the wizard or run
+
+```sh
+kirika setup --model-family kokoro --backend cpu --languages en,ja
+```
+
+To **add Japanese** to an existing installation, run `kirika setup --add-language ja` on the server. Stop a manually started server first. Setup keeps the existing hardware and default voice. To choose a different Japanese voice, add `--language-voice ja=jm_kumo`. Setup silently tests the selected languages before saving.
+
+- **Kokoro Compact** (190 MB) supports US and British English (`en-US`, `en-GB`), Spanish (`es`), French (`fr`), Hindi (`hi`), Italian (`it`), Brazilian Portuguese (`pt-BR`) and Mandarin (`zh`). Install the eSpeak NG runtime and language data for English diagnostics and other languages. Ubuntu packages are `libespeak-ng1` and `espeak-ng-data`.
+- **Kokoro Multilingual** (933 MB) adds the UniDic dictionary for Japanese (`ja`). Setup selects this file when you request Japanese and keeps any existing compact file. If you supply `--model` yourself, use the [multilingual GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/main/Kokoro-82M-GGUF). On Linux x86-64, setup uses `dpkg-deb` to extract a private copy of MeCab when needed. You can also install `libmecab2` or set `AUDIOCPP_MECAB_LIBRARY` to the absolute library path.
+- **Higgs** detects languages directly. Setup also has test sentences for German (`de`), Korean (`ko`), Polish (`pl`), Russian (`ru`) and Ukrainian (`uk`). The [full language list](https://huggingface.co/bosonai/higgs-tts-3-4b#supported-languages) is broader.
+
+Kokoro chooses one voice per request. Kana identifies Japanese. For Han characters alone, Kirika favors Mandarin unless Japanese is the default or Japanese is selected without Mandarin. For Latin text, Kirika chooses among configured languages and falls back to the default for uncertain results. Use `--language` to resolve ambiguity. A voice supplied directly or through a profile takes precedence.
+
+```sh
+kirika speak 'All tests passed.'
+kirika speak 'テストが完了しました。'
+kirika speak --language ja '先生'
+kirika speak --voice jm_kumo 'おはようございます。'
 ```
 
 ### Storage and unattended setup
@@ -109,7 +159,7 @@ Kirika uses a private `installation.json` in its state directory to track owners
 
 ## Try it without a GPU
 
-From the project root, build the CLI and start the simulator. It exercises authentication, queueing and job status without downloading weights or playing sound.
+For real CPU speech, use [Kokoro setup](#choose-a-model-and-hardware). For a silent test, build the CLI and start the simulator. It exercises authentication, queueing and job status without downloading weights or playing sound.
 
 ```sh
 cargo build --release --locked
@@ -134,7 +184,7 @@ Check the job with `./target/release/kirika status 3e3a2b2d31f1ccd8-1`, replacin
 
 ## Run the HTTP service
 
-Complete [setup](#install-on-linux) or [manual installation](#reproduce-the-installation) once. Start the server as the desktop user who owns the PipeWire session. For a GPU server without an audio device, use [`serve --headless`](#choose-where-to-listen).
+Complete [setup](#install-on-linux) or [manual installation](#reproduce-the-installation) once. Start the server as the desktop user who owns the PipeWire session. For a server without an audio device, use [`serve --headless`](#choose-where-to-listen).
 
 ```sh
 ./target/release/kirika serve
@@ -142,7 +192,7 @@ Complete [setup](#install-on-linux) or [manual installation](#reproduce-the-inst
 
 In a second terminal, run `./target/release/kirika status`. Wait for `"ready":true` and check that `mode` is `live`. The server warms up the model, checks the spoken error cache and tests the audio output silently. The readiness response includes a separate availability flag for each playback destination.
 
-Write each notification in the language you want to hear. You can also mix languages in one message. Higgs infers the language from the text. Use `--language` only to select optional [pronunciation rules](#delivery-profiles-and-pronunciation).
+Kokoro [selects a voice by language](#choose-speech-languages). The examples below use Higgs, which supports mixing languages. For either model, `--language` also selects optional [pronunciation rules](#delivery-profiles-and-pronunciation).
 
 ```sh
 ./target/release/kirika speak --http 'The build finished.'
@@ -151,7 +201,7 @@ Write each notification in the language you want to hear. You can also mix langu
 ./target/release/kirika speak --http 'API のビルドが完了しました。'
 ```
 
-**Use `speak --http` while the service is running.** In the full desktop build, plain [`speak`](#run-standalone-gpu-speech) loads its own worker and requires the server to be stopped. Kirika holds a per-user lock to prevent a second worker from competing for GPU memory.
+**Use `speak --http` while the service is running.** In the full desktop build, plain [`speak`](#run-standalone-speech) loads its own worker and requires the server to be stopped. Kirika holds a per-user lock to prevent a second worker from competing for memory.
 
 The server handles one job at a time and starts playing as soon as the first audio is ready. By default, 16 more jobs can wait. Set the limit with `serve --queue-capacity 32`. Ctrl+C or SIGTERM stops playback and clears pending jobs, history and retry keys.
 
@@ -173,7 +223,7 @@ kirika unmute
 - `queue` shows the active job, pending jobs, positions and estimated wait without exposing message text. `cancel` uses the ID returned from submission. `stop` cancels active and pending jobs for all clients on this server.
 - `mute` cancels audible notifications and blocks new ones, including urgent jobs. Omit `--for` to mute until `unmute` or a restart. Silent WAV exports are still available. `unmute` ends manual mute. [Quiet hours](#quiet-hours) still apply.
 
-### Release GPU memory between notifications
+### Release worker memory between notifications
 
 Start a live server with `kirika serve --idle-unload 15m` to stop the inference worker after 15 minutes without work. The server reports `"model":"idle"`, remains available for new requests, and reloads the model on demand. Run `kirika warmup` to reload it and wait for readiness. Without `--idle-unload`, the model stays resident.
 
@@ -258,7 +308,7 @@ For one session, run `kirika mcp --playback client`. For one notification, use `
 
 **The adapter's location matters.** If your IDE runs the agent and adapter on a remote SSH host, `client` plays there. Run the adapter on the computer with your speakers. If the remote agent can SSH back to that computer, its stdio command can be `ssh -T user@laptop /absolute/path/to/kirika mcp --playback client`. The laptop needs the saved server settings and access to its PipeWire session.
 
-For a server without PipeWire, start `kirika serve --headless` on the GPU machine. It keeps the same bind and authentication settings, skips all server audio checks, and reports `"audio":"disabled"` in `status`. Use `client` playback or silent WAV export. Requests for `server` or `both` return `503`. Ordinary servers also accept client playback during a server audio outage if synthesis is ready.
+For a server without PipeWire, start `kirika serve --headless` on the synthesis machine. It keeps the same bind and authentication settings, skips all server audio checks, and reports `"audio":"disabled"` in `status`. Use `client` playback or silent WAV export. Requests for `server` or `both` return `503`. Ordinary servers also accept client playback during a server audio outage if synthesis is ready.
 
 ### Register the laptop's MCP adapter
 
@@ -294,7 +344,11 @@ These settings apply to HTTP commands in both builds, including queue controls, 
 
 ## Voices and delivery
 
-Run `./target/release/kirika list-voices` against the running server. A fresh installation has `test`. After [adding a second voice](#add-a-named-voice), the response might look like this.
+Run `./target/release/kirika list-voices` against the running server. **Kokoro** defaults to `af_heart`. Its response includes `languages` (voice IDs to language codes), `language_voices` (configured defaults) and `unavailable` when presets lack resources. Check a single preset locally with `kirika inspect-voice jf_alpha --json`. Use `kirika speak --http --voice af_bella "Tests passed."` or `kirika speak --http --voice jf_alpha "テストが完了しました。"`. Stop the service before changing the persisted default with `kirika init --voice af_bella`.
+
+Kokoro accepts volume, pronunciation and queue settings. Kirika rejects emotion, sound effects, style, pitch and speed for Kokoro, including settings inherited from profiles. Reference imports and recording previews apply to Higgs.
+
+**Higgs** starts with `test`. After [adding a second voice](#add-a-named-voice), the response might look like this.
 
 ```json
 {"default_voice":"test","voices":["kirika","test"]}
@@ -317,7 +371,7 @@ Use the names exactly as listed. The same optional settings work with MCP `speak
 | `pitch` | `low`, `high` |
 | `volume` | Integer percent from 0 to 200. Default 100. |
 | `profile` | Configured profile name |
-| `language` | Pronunciation dictionary tag such as `en` or `en-US` |
+| `language` | Kokoro voice selection and pronunciation dictionary tag such as `ja` or `en-US` |
 | `priority` | `normal` (default), `urgent` |
 | `expires_in` | Integer seconds from 1 to 31,536,000 in HTTP and MCP. CLI flag `--expires-in`. |
 | `group` | Identifier for replacing a pending notification at the same destination |
@@ -399,7 +453,7 @@ job_id=$(printf '%s\n' "$receipt" | jq -er '.id') &&
 | Endpoint | What it tells you |
 | --- | --- |
 | `GET /health` | The HTTP process is responding and identifies its mode. |
-| `GET /ready` | Returns `200` when ready and `503` during warm-up or an outage. Check `model`, `voice`, `fallback_cache` and `audio` for the cause. Live mode includes the GPU and backend. |
+| `GET /ready` | Returns `200` when ready and `503` during warm-up or an outage. Check `model`, `voice`, `fallback_cache` and `audio` for the cause. Live mode includes the active model family, device and backend. |
 | `GET /v1/voices` | Returns `voices` and `default_voice` for this server. No recordings, paths or transcripts are sent. |
 | `POST /v1/speak` | `202` confirms queue admission. Send nonempty plain `text` and any [optional speech settings](#voices-and-delivery). The entire JSON body is limited to 16 KiB. |
 | `POST /v1/speak/stream` | Send the same JSON to stream raw PCM. Set `X-Kirika-Playback: both` to include server playback. The default for this endpoint is `client`. |
@@ -444,7 +498,7 @@ kirika_http "$kirika_url/v1/speak" -H 'Content-Type: application/json' \
 
 Kirika plays **“I cannot recognize the text”** followed by a safe English diagnostic. If the detail exceeds ten seconds (240,000 frames at 24 kHz), Kirika discards the entire detail and plays **“the error is too big to read, but is logged”**. Ordinary notifications can run longer. Kirika splits long text at sentence boundaries where possible.
 
-The cache contains both phrases and five fixed diagnostics in the default voice. This lets Kirika explain a synthesis failure even when Higgs has stopped. A valid but unlisted voice returns `422` with `unknown_voice` and uses the same error queue. If audio output fails, `fallback_played` stays false. Kirika checks for device recovery and restarts a failed worker for subsequent jobs. It never automatically repeats interrupted speech.
+The cache contains both phrases and five fixed diagnostics. It uses the default voice, with `af_heart` for English diagnostics when a non-English Kokoro voice is selected. This lets Kirika explain a synthesis failure even when the worker has stopped. A valid but unlisted voice returns `422` with `unknown_voice` and uses the same error queue. If audio output fails, `fallback_played` stays false. Kirika checks for device recovery and restarts a failed worker for subsequent jobs. It never automatically repeats interrupted speech.
 
 ## Connect Codex and Claude Code
 
@@ -466,7 +520,7 @@ claude mcp get kirika
 
 Claude Code defaults to a private registration for the current project. For all your projects, add `--scope user` before `kirika` in the registration command. Open a new agent session after registering. To remove a registration, use `codex mcp remove kirika` or `claude mcp remove kirika` with the matching scope.
 
-Each client launches its own `kirika mcp` process over stdin and stdout. Both adapters share the HTTP service's GPU worker. With default settings, run the local service and agents as the same desktop user with the same XDG config directory. For a custom port, pass the same `--port 9000` to `serve`, `mcp`, `list-voices`, `status` and `speak --http`.
+Each client launches its own `kirika mcp` process over stdin and stdout. Both adapters share the HTTP service's worker. With default settings, run the local service and agents as the same desktop user with the same XDG config directory. For a custom port, pass the same `--port 9000` to `serve`, `mcp`, `list-voices`, `status` and `speak --http`.
 
 | Tool | Example arguments | Result |
 | --- | --- | --- |
@@ -499,7 +553,7 @@ Example `speak` arguments after discovering `kirika`
 
 MCP tool discovery works while the service is stopped. Calling `list_voices` requires a running server and a valid token. For `service_unreachable` or `credential_unavailable`, check the server, port and token file. The adapter reconnects on the next call. After upgrading, restart the server and open a new agent session to load the new tool definitions.
 
-## Run standalone GPU speech
+## Run standalone speech
 
 After initialization, run these commands in the project directory as the desktop user. Each `speak` invocation loads the model once, speaks and exits. Use `--output` with a new filename to save audio silently.
 
@@ -510,7 +564,7 @@ After initialization, run these commands in the project directory as the desktop
 ./target/release/kirika bench --backend auto --pipewire --trials 30
 ```
 
-`bench` launches a fresh GPU worker for each prompt. It runs the prompt once cold and then repeats it on the same worker. All three prompts use the same reference. Without `--pipewire`, the benchmark only measures synthesis. With it, each trial also plays through a private link between two PipeWire streams. Both streams start disconnected from default hardware. The test uses neither the microphone nor speakers.
+`bench` launches a fresh worker for each prompt. It runs the prompt once cold and then repeats it on the same worker. Higgs uses three prompts with the same reference. Kokoro uses one prompt matching the configured voice language. Without `--pipewire`, the benchmark only measures synthesis. With it, each trial also plays through a private link between two PipeWire streams. Both streams start disconnected from default hardware. The test uses neither the microphone nor speakers.
 
 ## Diagnose setup and voice references
 
@@ -528,13 +582,13 @@ kirika inspect-voice assistant --preview --emotion happy
 
 ## Choose the GPU
 
-**For a 4 GB laptop GPU**, the current Higgs Audio v3 4B Q8 model is too large for a fully GPU-resident setup. Its file alone is 4.75 GiB. In earlier tests on an RTX 3060, whole-board usage rose by 5.42 GiB on CUDA and 5.07 GiB on Vulkan. The RTX 3050 Ti remains untested. The [audio.cpp Q8 report](https://github.com/0xShug0/audio.cpp/blob/main/docs/reports/gguf_q8_performance.md) also reports a 5.9 GiB peak for Higgs. Kirika has no CPU offload setting. The MCP adapter itself requires no GPU.
+For a **4 GB laptop GPU**, choose Kokoro. The Higgs Q8 file alone is 4.75 GiB. In earlier tests on an RTX 3060, whole-board usage rose by 5.42 GiB on CUDA and 5.07 GiB on Vulkan. The [audio.cpp Q8 report](https://github.com/0xShug0/audio.cpp/blob/main/docs/reports/gguf_q8_performance.md) reports a 5.9 GiB peak for Higgs.
 
-New installations default to `--backend auto`. Kirika probes the workers before loading the model. It prefers CUDA on NVIDIA hardware. If CUDA is unavailable on an NVIDIA GPU, Kirika reports why and tries Vulkan. Other supported GPUs use Vulkan. Explicit `cuda` and `vulkan` modes fail if the requested backend is unavailable. Kirika rejects software renderers and CPU-only inference. Once model loading starts, any error is returned directly.
+Automatic GPU discovery prefers CUDA on NVIDIA hardware and tries Vulkan if CUDA is unavailable. Other supported GPUs use Vulkan. Explicit `cuda` and `vulkan` modes fail if the requested backend is unavailable. Software renderers are excluded. Once model loading starts, any error is returned directly.
 
-Use `--device` with a unique description substring, worker device name or PCI address. Prefer a PCI address such as `0000:01:00.0` to identify the same card across workers with different indexes. Multiple matching devices cause an error. Use `--device auto` to clear a selector.
+Use `--device` with a unique description substring, worker device name or PCI address. Prefer a PCI address such as `0000:01:00.0` to identify the same card across workers with different indexes. Multiple matching devices cause an error. Use `--device auto` to clear a selector. Selecting CPU also clears a saved GPU selector. You cannot specify CPU with a GPU device.
 
-`setup` and `init` save GPU settings. GPU options on `serve`, standalone `speak` or `bench` apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed. To register both workers and enable automatic selection on an existing installation, run
+`setup` and `init` save inference settings. Backend options on `serve`, standalone `speak` or `bench` apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed. To register both workers and enable automatic selection on an existing installation, run
 
 ```sh
 ./target/release/kirika init --backend auto \
@@ -606,15 +660,15 @@ After `init` finishes, [start the foreground service](#run-the-http-service). In
 
 ## Voice persistence and recovery
 
-Kirika uses **zero-shot voice cloning**. The first `init --voice test` generates a synthetic recording and stores it with the script. Each voice has a base reference pair and can have optional emotion references. Kirika configures [audio.cpp voice presets](https://github.com/0xShug0/audio.cpp/blob/v0.9.8-mr3-acemusic/app/server/README.md#voices) once at startup. Switching voices between notifications reuses the same worker and model weights.
+Higgs uses **zero-shot voice cloning**. The first `init --voice test` generates a synthetic recording and stores it with the script. Each voice has a base reference pair and can have optional emotion references. Kirika configures [audio.cpp voice presets](https://github.com/0xShug0/audio.cpp/blob/v0.9.8-mr3-acemusic/app/server/README.md#voices) once at startup. Switching voices between notifications reuses the same worker and model weights.
 
 | Default location | Contents |
 | --- | --- |
-| `~/.config/kirika/config.toml` | Worker and model paths, backend, device selection and the default voice’s `voice_dir` |
+| `~/.config/kirika/config.toml` | Worker and model paths, `model_family`, `backend`, device selection, Higgs `voice_dir`, `languages`, `kokoro_voice` and `kokoro_voices` |
 | `~/.config/kirika/client.json` | Saved HTTP server address, private token file path and playback destination for the CLI and MCP |
 | `~/.config/kirika/token` | Private HTTP bearer token, mode `0600` |
 | `~/.local/share/kirika/voices/<name>/` | Matching `reference.wav` and `reference.txt` for each voice |
-| `~/.cache/kirika/errors/` | Spoken prompts keyed by model identity, WAV, transcript and prompt set |
+| `~/.cache/kirika/errors/` | Spoken prompts keyed by model identity, reference or preset, and prompt set |
 | `~/.local/state/kirika/errors.log` | Redacted diagnostics, also written to stderr. One previous file is retained at 1 MiB. |
 
 The corresponding XDG variables are `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`. Keep credentials, recordings and transcripts outside version control.
@@ -771,13 +825,13 @@ systemd-run --user --wait --pipe --collect --same-dir \
   "$PWD/target/release/kirika" bench --trials 30 --pipewire
 ```
 
-Use `--out <new-directory>` to override `runs/<timestamp>/`. Each run writes a summary, per-request JSON lines, GPU samples and the cold and first warm WAV for each prompt. The WAVs contain the generated PCM before playback.
+Use `--out <new-directory>` to override `runs/<timestamp>/`. Each run writes a summary, per-request JSON lines, available GPU samples and the cold and first warm WAV for each prompt. The WAVs contain the generated PCM before playback.
 
 - Trial 0 includes a new worker, with startup time recorded separately. The summary adds startup to the cold latency. Device discovery runs once before timing. OS file caches remain intact. Warm trials 1–30 use seeds 43–72. Percentiles use nearest rank.
 - First PCM measures time from requesting synthesis to decoding the first chunk. First signal measures the arrival of a chunk containing a sample at or above −40 dBFS. PipeWire latency includes buffering, stream setup and the time until that threshold is observed at the linked input port. It excludes the sound card, headphones and room.
 - Real-time factor (RTF) is synthesis duration divided by generated audio duration. Values under 1 mean generation is faster than playback. The reported generation time does not wait for the playback queue to drain.
 - Predicted gaps simulate a real-time consumer with the configured initial buffer. PipeWire xruns are separate observations from the output stream's profiler counter. GPU memory and utilization are whole-board readings sampled approximately every 100 ms and include the desktop.
-- `summary.json` records the requested and active backend, worker build, device identity and any fallback reason. Kirika verifies the worker's backend and model device before synthesis. It queries `nvidia-smi` by PCI address. When monitoring is unavailable, timing results remain available and `gpu` and `gpu_activity_confirmed` are null.
+- `summary.json` records the requested and active backend, worker build, device identity and any fallback reason. Kirika verifies the worker's backend and model device before synthesis. It records peak worker RSS from Linux procfs where available. GPU runs query `nvidia-smi` by PCI address. CPU runs skip GPU monitoring. When monitoring is unavailable, timing results remain available and `gpu` and `gpu_activity_confirmed` are null.
 
 ## Development checks
 

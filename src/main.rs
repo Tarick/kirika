@@ -4,6 +4,7 @@ mod delivery;
 mod doctor;
 mod export;
 mod mcp;
+mod model;
 mod paths;
 mod process;
 mod protocol;
@@ -23,6 +24,8 @@ mod cache;
 mod engine;
 #[cfg(feature = "server")]
 mod import;
+#[cfg(feature = "server")]
+mod language;
 #[cfg(feature = "server")]
 mod live;
 #[cfg(feature = "server")]
@@ -54,6 +57,7 @@ use {
     backend::{Mode, Runtime},
     clap::Args,
     engine::Worker,
+    model::Family,
     protocol::DEFAULT_PORT,
     serde::{Deserialize, Serialize},
 };
@@ -112,13 +116,13 @@ enum Action {
     /// Install a new release from GitHub.
     Update,
     #[cfg(feature = "server")]
-    /// Configure local Higgs v3 and generate a reusable synthetic test voice.
+    /// Configure local speech and initialize the default voice.
     Init(Init),
     #[cfg(feature = "server")]
     /// Build a local voice from one speaker's recordings. Stop serve first.
     ImportVoice(import::Options),
     #[cfg(feature = "server")]
-    /// Serve Higgs speech over HTTP. Use --simulate for silent tests.
+    /// Serve local speech over HTTP. Use --simulate for silent tests.
     Serve(service::Options),
     /// Show or update the server address, private token path and playback destination.
     Config {
@@ -183,13 +187,18 @@ enum Action {
         seed: u32,
     },
     #[cfg(feature = "server")]
-    /// Measure process-cold and warm syntheses with the same reference.
+    /// Measure cold and warm synthesis with the configured voice.
     Bench(bench::Options),
 }
 
 #[cfg(feature = "server")]
 #[derive(Args)]
 struct Init {
+    #[command(flatten)]
+    languages: language::LanguageOptions,
+    // Setup checks the candidate before atomically replacing a working configuration.
+    #[arg(long, hide=true, value_parser=["desktop","headless"])]
+    check_installation: Option<String>,
     /// Shared worker path for backends without a dedicated executable.
     #[arg(long)]
     engine: Option<PathBuf>,
@@ -199,10 +208,13 @@ struct Init {
     /// Path to a Vulkan-enabled audiocpp_server.
     #[arg(long)]
     vulkan_engine: Option<PathBuf>,
-    /// Path to the local Higgs Audio v3 TTS GGUF.
+    /// Family of the supplied GGUF. Detected automatically for recent audio.cpp files.
+    #[arg(long, value_enum)]
+    model_family: Option<Family>,
+    /// Path to the local audio.cpp TTS GGUF.
     #[arg(long)]
     model: Option<PathBuf>,
-    /// Select the default voice. Generate a synthetic reference if the directory is absent.
+    /// Select a Kokoro preset or a Higgs voice. Create a reference for a new Higgs voice.
     #[arg(long, value_parser = speech::voice_name)]
     voice: Option<String>,
     #[arg(long, default_value_t = 42)]
@@ -210,8 +222,16 @@ struct Init {
 }
 
 #[cfg(feature = "server")]
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Config {
+    #[serde(default)]
+    model_family: Family,
+    #[serde(default = "voices::kokoro_default")]
+    kokoro_voice: String,
+    #[serde(default)]
+    languages: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    kokoro_voices: std::collections::BTreeMap<String, String>,
     engine: Option<PathBuf>,
     cuda_engine: Option<PathBuf>,
     vulkan_engine: Option<PathBuf>,
@@ -246,6 +266,10 @@ impl Config {
                     && matches!(cli.command, Action::Init(_)) =>
             {
                 Self {
+                    model_family: Family::Higgs,
+                    kokoro_voice: voices::kokoro_default(),
+                    languages: Vec::new(),
+                    kokoro_voices: Default::default(),
                     engine: None,
                     cuda_engine: None,
                     vulkan_engine: None,
@@ -264,13 +288,7 @@ impl Config {
         {
             cfg.model = paths::absolute(Path::new(&dir))?.join(file);
         }
-        if let Some(mode) = cli.backend {
-            cfg.backend = mode;
-        }
-        if let Some(name) = cli.device.as_deref() {
-            let name = name.trim();
-            cfg.device = (!name.eq_ignore_ascii_case("auto")).then(|| name.to_owned());
-        }
+        cfg.apply_backend(cli.backend, cli.device.as_deref())?;
         if let Action::Init(init) = &cli.command {
             for (new, slot) in [
                 (&init.engine, &mut cfg.engine),
@@ -286,13 +304,56 @@ impl Config {
             if let Some(model) = &init.model {
                 cfg.model = model.canonicalize().context("resolve model path")?;
             }
+            let supplied = init.model.is_some() || std::env::var_os("KIRIKA_MODEL").is_some();
+            if supplied && init.model_family.is_none() {
+                if let Some(found) = Family::detect(&cfg.model)? {
+                    cfg.model_family = found;
+                }
+            } else if let Some(family) = init.model_family {
+                ensure!(
+                    supplied || cfg.model_family == family,
+                    "changing family with init requires --model FILE, or run kirika setup --model-family {}",
+                    family.spec().id
+                );
+                cfg.model_family = family;
+            }
+            cfg.configure_languages(&init.languages)?;
             if let Some(voice) = &init.voice {
-                cfg.voice_dir = xdg("XDG_DATA_HOME", ".local/share")?
-                    .join("voices")
-                    .join(voice);
+                match cfg.model_family {
+                    Family::Higgs => {
+                        cfg.voice_dir = xdg("XDG_DATA_HOME", ".local/share")?
+                            .join("voices")
+                            .join(voice)
+                    }
+                    Family::Kokoro => {
+                        let code = voices::kokoro_language(voice)?;
+                        cfg.languages.retain(|lang| lang != code);
+                        cfg.languages.insert(0, code.into());
+                        cfg.kokoro_voices.insert(code.into(), voice.clone());
+                        cfg.kokoro_voice = voice.clone();
+                    }
+                }
             }
         }
         Ok(cfg)
+    }
+
+    fn apply_backend(&mut self, mode: Option<Mode>, device: Option<&str>) -> Result<()> {
+        if let Some(mode) = mode {
+            self.backend = mode;
+            if mode == Mode::Cpu {
+                self.device = None;
+            }
+        }
+        if let Some(name) = device {
+            let name = name.trim();
+            self.device = (!name.eq_ignore_ascii_case("auto")).then(|| name.to_owned());
+        }
+        ensure!(
+            self.backend != Mode::Cpu || self.device.is_none(),
+            "--backend cpu cannot select a GPU with --device"
+        );
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -300,6 +361,8 @@ impl Config {
             self.model.is_file(),
             "missing model, use init --model <GGUF>"
         );
+        self.model_family.check(&self.model)?;
+        self.check_language_resources()?;
         ensure!(
             self.device.as_deref().is_none_or(|d| !d.trim().is_empty()),
             "empty --device selector"
@@ -308,6 +371,9 @@ impl Config {
     }
 
     async fn init_voice(&self, runtime: &Runtime, seed: u32) -> Result<()> {
+        if self.model_family == Family::Kokoro {
+            return Ok(());
+        }
         let dir = &self.voice_dir;
         if dir.exists() {
             voices::Reference::load(dir).context("incomplete voice, refusing to overwrite")?;
@@ -366,7 +432,7 @@ async fn run(cli: Cli) -> Result<()> {
     ) {
         ensure!(
             cli.backend.is_none() && cli.device.is_none(),
-            "set GPU options on the real server"
+            "set inference options on the real server"
         );
     }
     let client = || {
@@ -440,7 +506,7 @@ async fn run_local(mut cli: Cli) -> Result<()> {
     if matches!(&cli.command, Action::Serve(opts) if opts.simulate) {
         ensure!(
             cli.backend.is_none() && cli.device.is_none(),
-            "set GPU options on the real server"
+            "set inference options on the real server"
         );
     }
     let dir = xdg("XDG_CONFIG_HOME", ".config")?;
@@ -486,14 +552,22 @@ async fn run_local(mut cli: Cli) -> Result<()> {
     let runtime = Runtime::resolve(&cfg).await?;
     match cli.command {
         Action::Init(init) => {
-            cfg.init_voice(&runtime, init.seed).await?;
-            if !cache::Cache::complete(&cfg)? {
-                let voices = voices::Library::single(&cfg.voice_dir)?;
-                let worker = Worker::start(&cfg, &runtime, Some(&voices)).await?;
-                cache::Cache::prepare(&cfg, &worker).await?;
-                worker.stop().await?;
+            if runtime.backend == backend::Backend::Cpu && cfg.model_family == Family::Higgs {
+                eprintln!(
+                    "Higgs on CPU can be slow. Initializing the voice and spoken error cache may take several minutes."
+                );
             }
+            cfg.init_voice(&runtime, init.seed).await?;
+            let voices = voices::Library::configured(&cfg, false)?;
+            let worker = Worker::start(&cfg, &runtime, Some(&voices)).await?;
+            worker.warmup().await?;
+            worker.check_languages(&cfg).await?;
+            cache::Cache::prepare(&cfg, &worker).await?;
+            worker.stop().await?;
             token::load_or_create(&dir)?;
+            if let Some(mode) = init.check_installation {
+                doctor::candidate(&cfg, mode == "headless").await?;
+            }
             let tmp = tempfile::NamedTempFile::new_in(&dir)?;
             fs::write(tmp.path(), toml::to_string_pretty(&cfg)?)?;
             let new = config.symlink_metadata().is_err();
@@ -504,15 +578,16 @@ async fn run_local(mut cli: Cli) -> Result<()> {
         }
         Action::Bench(opts) => bench::run(&cfg, &runtime, opts).await,
         Action::Speak {
-            speech,
+            mut speech,
             output,
             seed,
             ..
         } => {
-            let voices = voices::Library::discover(&cfg.voice_dir)?;
-            if let Some(name) = &speech.voice {
-                ensure!(voices.presets.contains_key(name), "unknown voice: {name}");
-            }
+            let voices = voices::Library::configured(&cfg, true)?;
+            voices
+                .list()
+                .resolve(&mut speech)
+                .map_err(|err| anyhow::anyhow!(err.detail()))?;
             let mut wav = output.as_deref().map(export::Wav::new).transpose()?;
             let worker = Worker::start(&cfg, &runtime, Some(&voices)).await?;
             let mut seconds = 0.0;
@@ -551,7 +626,7 @@ async fn run_local(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         _ => {
-            unreachable!("handled before GPU startup")
+            unreachable!("handled before worker startup")
         }
     }
 }
@@ -632,7 +707,7 @@ mod tests {
         assert_eq!(cfg.device, None);
         assert!(cfg.cuda_engine.as_ref().unwrap().is_absolute());
         assert!(cfg.vulkan_engine.is_none());
-        assert!(Cli::try_parse_from(["kirika", "bench", "--backend", "cpu"]).is_err());
+        assert!(Cli::try_parse_from(["kirika", "bench", "--backend", "cpu"]).is_ok());
         assert!(Cli::try_parse_from(["kirika", "init", "--voice", "../unsafe"]).is_err());
         let named = Cli::try_parse_from([
             "kirika",
@@ -708,6 +783,10 @@ mod tests {
     async fn preserves_reference_and_rejects_broken_pair() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cfg = Config {
+            model_family: Family::Higgs,
+            kokoro_voice: voices::kokoro_default(),
+            languages: Vec::new(),
+            kokoro_voices: Default::default(),
             engine: None,
             cuda_engine: None,
             vulkan_engine: None,

@@ -32,7 +32,7 @@ pub struct Cache {
     details: Vec<(Failure, Vec<u8>)>,
 }
 
-fn identity(model: &Path, wav: &Path, transcript: &str) -> Result<String> {
+fn identity(model: &Path, wav: Option<&Path>, transcript: &str) -> Result<String> {
     // Include inode and change time so replacing the multi-GB GGUF in place
     // invalidates the cache without reading the entire model twice at startup.
     let meta = fs::metadata(model)?;
@@ -48,7 +48,12 @@ fn identity(model: &Path, wav: &Path, transcript: &str) -> Result<String> {
     ] {
         hash.update(n.to_le_bytes());
     }
-    hash.update(Sha256::digest(fs::read(wav)?));
+    if let Some(wav) = wav {
+        // Preserve the existing Higgs cache identity.
+        hash.update(Sha256::digest(fs::read(wav)?));
+    } else {
+        hash.update(b"kokoro-preset-v1");
+    }
     hash.update(Sha256::digest(transcript));
     for text in [INTRO, TOO_LONG]
         .into_iter()
@@ -60,14 +65,18 @@ fn identity(model: &Path, wav: &Path, transcript: &str) -> Result<String> {
 }
 
 fn directory(cfg: &Config) -> Result<PathBuf> {
-    let reference = crate::voices::Reference::load(&cfg.voice_dir)?;
-    Ok(xdg("XDG_CACHE_HOME", ".cache")?
-        .join("errors")
-        .join(identity(
-            &cfg.model,
-            &reference.voice_ref,
-            &reference.reference_text,
-        )?))
+    let id = match cfg.model_family {
+        crate::Family::Kokoro => identity(&cfg.model, None, &cfg.kokoro_voice)?,
+        crate::Family::Higgs => {
+            let reference = crate::voices::Reference::load(&cfg.voice_dir)?;
+            identity(
+                &cfg.model,
+                Some(&reference.voice_ref),
+                &reference.reference_text,
+            )?
+        }
+    };
+    Ok(xdg("XDG_CACHE_HOME", ".cache")?.join("errors").join(id))
 }
 
 fn load(path: &Path) -> Result<Vec<u8>> {
@@ -119,7 +128,9 @@ async fn fixed(worker: &Worker, dir: &Path, name: &str, text: &str) -> Result<Ve
     if let Ok(pcm) = load(&dir.join(name)) {
         return Ok(pcm);
     }
-    let clip = worker.synthesize(text, None, 42, |_| Ok(())).await?;
+    let clip = worker
+        .synthesize(text, worker.diagnostic_voice(), 42, |_| Ok(()))
+        .await?;
     store(dir, name, clip.pcm)
 }
 
@@ -167,6 +178,17 @@ impl Cache {
     }
 
     pub fn announcement(&self, failure: Failure) -> Vec<u8> {
+        let failure = if matches!(
+            failure,
+            Failure::UnsupportedControl
+                | Failure::UnsupportedLanguage
+                | Failure::MissingUnidic
+                | Failure::MissingMecab
+        ) {
+            Failure::InvalidRequest
+        } else {
+            failure
+        };
         let mut audio = self.intro.clone();
         audio.resize(audio.len() + 150 * audio::BYTES_PER_MS, 0);
         if let Some((_, pcm)) = self.details.iter().find(|(kind, _)| *kind == failure) {
@@ -231,16 +253,19 @@ mod tests {
         let wav = dir.path().join("voice");
         fs::write(&model, "weights")?;
         fs::write(&wav, "a")?;
-        let a = identity(&model, &wav, "one")?;
+        let a = identity(&model, Some(&wav), "one")?;
+        let preset = identity(&model, None, "af_heart")?;
+        assert_ne!(preset, a);
+        assert_ne!(preset, identity(&model, None, "af_bella")?);
         let copy = dir.path().join("copy");
         fs::copy(&wav, &copy)?;
-        assert_eq!(a, identity(&model, &copy, "one")?);
-        assert_ne!(a, identity(&model, &wav, "two")?);
+        assert_eq!(a, identity(&model, Some(&copy), "one")?);
+        assert_ne!(a, identity(&model, Some(&wav), "two")?);
         fs::write(&wav, "b")?;
-        let b = identity(&model, &wav, "one")?;
+        let b = identity(&model, Some(&wav), "one")?;
         assert_ne!(a, b);
         fs::write(&model, "new weights")?;
-        assert_ne!(b, identity(&model, &wav, "one")?);
+        assert_ne!(b, identity(&model, Some(&wav), "one")?);
         Ok(())
     }
 }

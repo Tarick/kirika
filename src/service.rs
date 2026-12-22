@@ -48,7 +48,7 @@ pub struct Options {
     /// Maximum waiting notifications, in addition to the one being processed.
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=256))]
     queue_capacity: u16,
-    /// Release GPU memory after this much idle time, e.g. 15m. Reload on demand.
+    /// Release worker memory after this much idle time, e.g. 15m. Reload on demand.
     #[arg(long, conflicts_with="simulate",value_parser=crate::protocol::duration_seconds,value_name="DURATION")]
     idle_unload: Option<u64>,
     #[command(flatten)]
@@ -364,13 +364,7 @@ fn submit(
             .delivery
             .apply(&mut speech)
             .map_err(|_| Failure::InvalidRequest)?;
-        if speech
-            .voice
-            .as_ref()
-            .is_some_and(|v| !queue.catalog.voices.contains(v))
-        {
-            return Err(Failure::UnknownVoice);
-        }
+        queue.catalog.resolve(&mut speech)?;
         Ok(speech)
     });
     let problem = input.as_ref().err().copied();

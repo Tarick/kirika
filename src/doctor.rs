@@ -80,7 +80,12 @@ pub async fn run(opts: &Options, cli: &Cli) -> Result<()> {
     }
     if !opts.remote_only && (cfg!(feature = "server") || opts.local_only || opts.headless) {
         #[cfg(feature = "server")]
-        desktop(cli, opts.headless, &mut report).await;
+        desktop(
+            |path| crate::Config::load_unvalidated(path, cli),
+            opts.headless,
+            &mut report,
+        )
+        .await;
         #[cfg(not(feature = "server"))]
         report.add(
             "desktop",
@@ -297,8 +302,19 @@ async fn pipewire(check: &'static str, report: &mut Report) {
 }
 
 #[cfg(feature = "server")]
-async fn desktop(cli: &Cli, headless: bool, report: &mut Report) {
-    use crate::{Config, backend::Runtime, cache::Cache, delivery::Delivery, xdg};
+pub(crate) async fn candidate(cfg: &crate::Config, headless: bool) -> Result<()> {
+    let mut report = Report::default();
+    desktop(|_| Ok(cfg.clone()), headless, &mut report).await;
+    report.print(false)
+}
+
+#[cfg(feature = "server")]
+async fn desktop(
+    load: impl FnOnce(&std::path::Path) -> Result<crate::Config>,
+    headless: bool,
+    report: &mut Report,
+) {
+    use crate::{backend::Runtime, cache::Cache, delivery::Delivery, xdg};
 
     let config = (|| {
         let dir = xdg("XDG_CONFIG_HOME", ".config")?;
@@ -317,26 +333,41 @@ async fn desktop(cli: &Cli, headless: bool, report: &mut Report) {
             }),
         );
         let path = dir.join("config.toml");
-        let cfg = Config::load_unvalidated(&path, cli)?;
+        let cfg = load(&path)?;
         Ok((cfg, path))
     })();
     match config {
         Ok((cfg, path)) => {
-            report.add("desktop_config", "ok", format!("Loaded {}", path.display()));
-            let model = model_file(&cfg.model);
-            let voice = inspect_reference(&cfg.voice_dir, false);
-            let check_cache = model.is_ok() && voice.is_ok();
-            report.record("model", model);
-            report.record(
-                "default_voice",
-                voice.map(|reference| {
+            report.add(
+                "desktop_config",
+                "ok",
+                format!("Validated settings for {}", path.display()),
+            );
+            let model = model_file(&cfg.model).and_then(|msg| {
+                cfg.model_family.check(&cfg.model)?;
+                Ok(format!("{} • {msg}", cfg.model_family.spec().id))
+            });
+            let voice = match cfg.model_family {
+                crate::Family::Higgs => inspect_reference(&cfg.voice_dir, false).map(|reference| {
                     format!(
                         "{:.2}s reference at {}",
                         reference.seconds,
                         cfg.voice_dir.display()
                     )
                 }),
-            );
+                crate::Family::Kokoro => crate::voices::kokoro_language(&cfg.kokoro_voice)
+                    .map(|lang| format!("Built-in {} ({lang})", cfg.kokoro_voice)),
+            };
+            let check_cache = model.is_ok() && voice.is_ok();
+            report.record("model", model);
+            report.record("default_voice", voice);
+            if !cfg.languages.is_empty() {
+                report.record(
+                    "speech_languages",
+                    cfg.check_language_resources()
+                        .map(|()| cfg.languages.join(", ")),
+                );
+            }
             if check_cache {
                 report.record("fallback_cache", (|| {
                     ensure!(Cache::complete(&cfg)?, "Missing or invalid fallback audio for this model and voice. Run kirika init to rebuild it");
@@ -358,13 +389,19 @@ async fn desktop(cli: &Cli, headless: bool, report: &mut Report) {
                 );
                 let runtime = Runtime::resolve(&cfg).await?;
                 Ok(format!(
-                    "{} GPU {} ({})",
+                    "Requested {:?}, using {} device {} ({})",
+                    cfg.backend,
                     runtime.backend.name(),
                     runtime.device.index,
                     runtime.device.description
                 ))
             };
-            report.record("worker_gpu", runtime.await);
+            let cpu = matches!(
+                cfg.backend
+                    .effective(cfg.model_family, cfg.device.as_deref()),
+                Ok(crate::backend::Mode::Cpu)
+            );
+            report.record(if cpu { "worker_cpu" } else { "worker_gpu" }, runtime.await);
         }
         Err(error) => {
             report.record("desktop_config", Err(error));
@@ -580,6 +617,35 @@ pub async fn inspect(opts: Inspect) -> Result<()> {
     use serde_json::{Map, Value, json};
     use std::io::ErrorKind;
 
+    let config = crate::xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml");
+    if let Ok(text) = files::read_text(&config, 64 * 1024)
+        && let Ok(cfg) = toml::from_str::<crate::Config>(&text)
+        && cfg.model_family == crate::Family::Kokoro
+    {
+        let name = opts.name.as_deref().unwrap_or(&cfg.kokoro_voice);
+        let lang = crate::voices::kokoro_language(name)?;
+        let issue = if lang == "ja" {
+            crate::voices::japanese_error(&cfg)?
+        } else {
+            None
+        };
+        ensure!(
+            !opts.preview,
+            "Kokoro voices have no reference recording. Use kirika speak --voice {name} with sample text."
+        );
+        if opts.json {
+            println!(
+                "{}",
+                json!({"voice":name,"language":lang,"model_family":"kokoro","built_in":true,"available":issue.is_none(),"reason":issue.map(|e| e.detail())})
+            );
+        } else {
+            println!("Kokoro built-in voice {name} ({lang})");
+            if let Some(reason) = issue {
+                println!("Unavailable. {}", reason.detail());
+            }
+        }
+        return Ok(());
+    }
     let dir = voice_directory(opts.name.as_deref())?;
     if !opts.json {
         println!("Voice {}", dir.display().to_string().escape_debug());

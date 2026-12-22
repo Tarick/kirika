@@ -251,7 +251,11 @@ fn telemetry<T>(result: Result<T>) -> Option<T> {
 }
 
 pub async fn run(cfg: &Config, runtime: &Runtime, opts: Options) -> Result<()> {
-    let voices = crate::voices::Library::single(&cfg.voice_dir)?;
+    let voices = crate::voices::Library::configured(cfg, false)?;
+    let prompts = match cfg.model_family {
+        crate::Family::Kokoro => vec![crate::voices::sample(&voices.default_voice)?],
+        crate::Family::Higgs => CASES.to_vec(),
+    };
     let dir = opts.out.unwrap_or_else(|| {
         crate::paths::home()
             .cloned()
@@ -270,10 +274,15 @@ pub async fn run(cfg: &Config, runtime: &Runtime, opts: Options) -> Result<()> {
     }
     fs::create_dir(&dir).with_context(|| format!("create new directory {}", dir.display()))?;
     eprintln!("Saving measurements in {}", dir.display());
-    let monitor = telemetry(Monitor::start(runtime, dir.join("gpu.csv")).await);
+    let monitor = if runtime.backend == crate::backend::Backend::Cpu {
+        None
+    } else {
+        telemetry(Monitor::start(runtime, dir.join("gpu.csv")).await)
+    };
+    let mut peak_rss_kib = None;
     let mut results = Vec::new();
     let mut raw = fs::File::create_new(dir.join("trials.jsonl"))?;
-    for (lang, text) in CASES {
+    for &(lang, text) in &prompts {
         let mut trials = Vec::new();
         let start = Instant::now();
         let worker = Worker::start(cfg, runtime, Some(&voices)).await?;
@@ -319,6 +328,7 @@ pub async fn run(cfg: &Config, runtime: &Runtime, opts: Options) -> Result<()> {
             );
             trials.push(row);
         }
+        peak_rss_kib = peak_rss_kib.max(worker.peak_rss_kib());
         worker.stop().await?;
         results.push(summarize(&trials));
     }
@@ -326,13 +336,20 @@ pub async fn run(cfg: &Config, runtime: &Runtime, opts: Options) -> Result<()> {
         Some(monitor) => telemetry(monitor.finish().await),
         None => None,
     };
-    let activity = gpu
-        .as_ref()
-        .map(|gpu| gpu.peak_mib > gpu.initial_mib + 1024 && gpu.max_util_percent > 0);
+    let activity = gpu.as_ref().map(|gpu| {
+        gpu.peak_mib
+            > gpu.initial_mib
+                + if cfg.model_family == crate::Family::Kokoro {
+                    32
+                } else {
+                    1024
+                }
+            && gpu.max_util_percent > 0
+    });
     let summary = serde_json::json!({
         "gpu": gpu, "gpu_activity_confirmed":activity, "backend": runtime.backend,
         "requested_backend":cfg.backend, "device":runtime.device, "worker_build":runtime.build,
-        "fallback_reason":runtime.fallback_reason, "prompts": CASES, "results": results,
+        "fallback_reason":runtime.fallback_reason, "prompts": prompts, "model_family":cfg.model_family, "peak_rss_kib":peak_rss_kib, "default_voice":voices.default_voice, "results": results,
         "model_file": cfg.model.file_name().and_then(|s| s.to_str()),
         "sample_rate": audio::RATE, "prebuffer_ms": audio::PREBUFFER_MS, "threshold": audio::THRESHOLD
     });

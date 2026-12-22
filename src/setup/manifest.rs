@@ -269,12 +269,23 @@ impl Manifest {
                 path == self
                     .models_dir
                     .join(format!(".kirika-{}.part", self.installation_id))
-                    || ["cuda", "cudart", "nccl", "vulkan"].iter().any(|key| {
-                        path == p
-                            .cache
-                            .join("downloads")
-                            .join(format!("{}-{key}.part", self.installation_id))
-                    })
+                    || path
+                        == self
+                            .models_dir
+                            .join(format!(".kirika-{}-kokoro.part", self.installation_id))
+                    || path
+                        == self.models_dir.join(format!(
+                            ".kirika-{}-multilingual.part",
+                            self.installation_id
+                        ))
+                    || ["cuda", "cudart", "nccl", "vulkan", "mecab"]
+                        .iter()
+                        .any(|key| {
+                            path == p
+                                .cache
+                                .join("downloads")
+                                .join(format!("{}-{key}.part", self.installation_id))
+                        })
             }
             Kind::Binary => path == p.executable,
             Kind::Marker => p.home.is_some() && path == p.data.join("bin/.kirika-home"),
@@ -282,7 +293,9 @@ impl Manifest {
             Kind::Service => !self.portable && path == unit()?,
             Kind::Worker => path.starts_with(p.data.join("engines")),
             Kind::Import => path.starts_with(p.data.join("import")),
-            Kind::Model => path == self.models_dir.join(MODEL),
+            Kind::Model => [HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE]
+                .iter()
+                .any(|file| path == self.models_dir.join(file)),
             Kind::Cache => {
                 path.starts_with(p.cache.join("errors"))
                     && path.extension().is_some_and(|v| v == "wav")

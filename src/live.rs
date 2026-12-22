@@ -1,4 +1,4 @@
-//! Resident Higgs worker, streaming playback and offline error announcements.
+//! Resident speech worker, streaming playback and offline error announcements.
 use crate::{
     Config, Worker,
     audio::{self, Clip},
@@ -36,7 +36,7 @@ pub struct Live {
 
 impl Live {
     pub async fn new(cfg: Config, isolated: Option<PathBuf>, headless: bool) -> Result<Self> {
-        let voices = Library::discover(&cfg.voice_dir)?;
+        let voices = Library::configured(&cfg, true)?;
         let runtime = Runtime::resolve(&cfg).await?;
         let log_dir = crate::paths::logs()?;
         private_dir(&log_dir)?;
@@ -71,6 +71,8 @@ impl Live {
             "unavailable"
         };
         let mut runtime = json!(self.runtime);
+        runtime["model_family"] = json!(self.cfg.model_family);
+        runtime["default_voice"] = json!(self.voices.default_voice);
         runtime["requested_backend"] = json!(self.cfg.backend);
         runtime["output"] = json!(if self.headless {
             "headless"
@@ -101,11 +103,7 @@ impl Live {
 
     async fn load(&mut self) -> Result<()> {
         let worker = Worker::start(&self.cfg, &self.runtime, Some(&self.voices)).await?;
-        // Exercise the reference encoder and PCM decoder silently, even on a cache hit.
-        worker
-            .synthesize("Ready.", None, 42, |_| Ok(()))
-            .await
-            .context("warm up Higgs")?;
+        worker.warmup().await?;
         let cache = Cache::prepare(&self.cfg, &worker).await?;
         self.idle = false;
         self.worker = Some(worker);
@@ -164,9 +162,9 @@ impl Live {
     pub async fn recover(&mut self, wake: bool) {
         if self.worker.is_none() && (!self.idle || wake) {
             self.idle = false;
-            eprintln!("Restarting Higgs for subsequent requests");
+            eprintln!("Restarting the speech worker for subsequent requests");
             if self.load().await.is_err() {
-                eprintln!("Higgs restart failed");
+                eprintln!("Speech worker restart failed");
                 return;
             }
         }

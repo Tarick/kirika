@@ -1,7 +1,8 @@
 //! Only the desktop reads reference files. A running service keeps the same
 //! set of presets through worker restarts.
 use crate::{
-    audio,
+    Config, Family, audio, language,
+    queue::Failure,
     speech::{Speech, voice_name},
     validate_text, xdg,
 };
@@ -41,7 +42,72 @@ impl Reference {
     }
 }
 
+// Built-in voice IDs from the pinned audio.cpp kokoro_tts spec. The
+// phonemizer is selected by the voice, not by the pronunciation dictionary.
+pub(crate) const KOKORO: &[(&str, &str, &str)] = &[
+    (
+        "en-us",
+        "All twelve tests passed.",
+        "af_alloy af_aoede af_bella af_heart af_jessica af_kore af_nicole af_nova af_river af_sarah af_sky am_adam am_echo am_eric am_fenrir am_liam am_michael am_onyx am_puck am_santa",
+    ),
+    (
+        "en-gb",
+        "All twelve tests passed.",
+        "bf_alice bf_emma bf_isabella bf_lily bm_daniel bm_fable bm_george bm_lewis",
+    ),
+    (
+        "es",
+        "Todas las pruebas pasaron.",
+        "ef_dora em_alex em_santa",
+    ),
+    ("fr-fr", "Tous les tests ont réussi.", "ff_siwis"),
+    (
+        "hi",
+        "सभी परीक्षण सफल रहे।",
+        "hf_alpha hf_beta hm_omega hm_psi",
+    ),
+    (
+        "it",
+        "Tutti i test sono stati superati.",
+        "if_sara im_nicola",
+    ),
+    (
+        "ja",
+        "テストがすべて成功しました。",
+        "jf_alpha jf_gongitsune jf_nezumi jf_tebukuro jm_kumo",
+    ),
+    (
+        "pt-br",
+        "Todos os testes passaram.",
+        "pf_dora pm_alex pm_santa",
+    ),
+    (
+        "zh",
+        "所有测试都通过了。",
+        "zf_xiaobei zf_xiaoni zf_xiaoxiao zf_xiaoyi zm_yunjian zm_yunxi zm_yunxia zm_yunyang",
+    ),
+];
+
+pub fn kokoro_default() -> String {
+    "af_heart".into()
+}
+
+pub fn sample(voice: &str) -> Result<(&'static str, &'static str)> {
+    KOKORO
+        .iter()
+        .find(|(_, _, ids)| ids.split_whitespace().any(|id| id == voice))
+        .map(|&(language, text, _)| (language, text))
+        .with_context(|| format!("unknown Kokoro voice {voice:?}, try af_heart"))
+}
+
+pub fn kokoro_language(voice: &str) -> Result<&'static str> {
+    Ok(sample(voice)?.0)
+}
+
 pub struct Library {
+    language_voices: BTreeMap<String, String>,
+    japanese_error: Option<Failure>,
+    family: Family,
     pub default_voice: String,
     pub presets: BTreeMap<String, Reference>,
 }
@@ -49,11 +115,105 @@ pub struct Library {
 /// Safe for remote discovery. Keep paths and transcripts out of the API.
 #[derive(Serialize)]
 pub struct VoiceList {
+    #[serde(skip)]
+    pub family: Family,
     pub default_voice: String,
     pub voices: Vec<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub languages: BTreeMap<&'static str, &'static str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub language_voices: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unavailable: BTreeMap<&'static str, Failure>,
+}
+
+impl VoiceList {
+    // Resolve once per request, before splitting it into synthesis chunks.
+    pub fn resolve(&self, speech: &mut Speech) -> Result<(), Failure> {
+        if self.family == Family::Kokoro && speech.voice.is_none() {
+            let fallback = self.languages[self.default_voice.as_str()];
+            let code = match speech.language.as_deref() {
+                Some(tag) if tag.eq_ignore_ascii_case("en") && fallback.starts_with("en-") => {
+                    fallback
+                }
+                Some(tag) => language::canonical(tag).ok_or(Failure::UnsupportedLanguage)?,
+                None => language::detect(&speech.text, &self.language_voices, fallback)
+                    .unwrap_or(fallback),
+            };
+            let voice = self
+                .language_voices
+                .get(code)
+                .map(String::as_str)
+                .or_else(|| language::default_voice(code))
+                .ok_or(Failure::UnsupportedLanguage)?;
+            speech.voice = Some(voice.to_owned());
+        }
+        self.validate(speech)
+    }
+
+    pub fn validate(&self, speech: &Speech) -> Result<(), Failure> {
+        if speech
+            .voice
+            .as_ref()
+            .is_some_and(|v| !self.voices.contains(v))
+        {
+            return Err(Failure::UnknownVoice);
+        }
+        if let Some(reason) = speech
+            .voice
+            .as_deref()
+            .and_then(|v| self.unavailable.get(v))
+        {
+            return Err(*reason);
+        }
+        if self.family == Family::Kokoro
+            && (speech.emotion.is_some()
+                || speech.sfx.is_some()
+                || speech.style.is_some()
+                || speech.pitch.is_some()
+                || speech.speed.is_some())
+        {
+            return Err(Failure::UnsupportedControl);
+        }
+        Ok(())
+    }
+}
+
+pub fn japanese_error(cfg: &Config) -> Result<Option<Failure>> {
+    if !cfg.model.is_file() {
+        return Ok(None);
+    }
+    Ok(match crate::model::has_unidic(&cfg.model)? {
+        Some(false) => Some(Failure::MissingUnidic),
+        Some(true) if !language::has_mecab() => Some(Failure::MissingMecab),
+        _ => None,
+    })
 }
 
 impl Library {
+    pub fn configured(cfg: &Config, discover: bool) -> Result<Self> {
+        match cfg.model_family {
+            Family::Higgs if discover => Self::discover(&cfg.voice_dir),
+            Family::Higgs => Self::single(&cfg.voice_dir),
+            Family::Kokoro => {
+                let default_code = kokoro_language(&cfg.kokoro_voice)?;
+                let mut language_voices = BTreeMap::new();
+                for code in &cfg.languages {
+                    language_voices.insert(code.clone(), cfg.voice_for(code)?.to_owned());
+                }
+                language_voices.insert(default_code.into(), cfg.kokoro_voice.clone());
+                let japanese_error = japanese_error(cfg)?;
+                Ok(Self {
+                    language_voices,
+                    japanese_error,
+                    family: Family::Kokoro,
+                    default_voice: cfg.kokoro_voice.clone(),
+                    presets: BTreeMap::new(),
+                })
+            }
+        }
+    }
+
     pub fn single(dir: &Path) -> Result<Self> {
         // Older configurations can point to an arbitrary directory.
         let default_voice = dir
@@ -63,6 +223,9 @@ impl Library {
             .unwrap_or_else(|| "default".into());
         let reference = Reference::load(dir).context("load default voice")?;
         Ok(Self {
+            family: Family::Higgs,
+            language_voices: BTreeMap::new(),
+            japanese_error: None,
             presets: BTreeMap::from([(default_voice.clone(), reference)]),
             default_voice,
         })
@@ -135,7 +298,29 @@ impl Library {
     }
 
     pub fn list(&self) -> VoiceList {
+        if self.family == Family::Kokoro {
+            let languages: BTreeMap<_, _> = KOKORO
+                .iter()
+                .flat_map(|&(lang, _, ids)| ids.split_whitespace().map(move |id| (id, lang)))
+                .collect();
+            return VoiceList {
+                family: self.family,
+                default_voice: self.default_voice.clone(),
+                language_voices: self.language_voices.clone(),
+                unavailable: languages
+                    .iter()
+                    .filter(|(_, lang)| **lang == "ja")
+                    .filter_map(|(&id, _)| self.japanese_error.map(|reason| (id, reason)))
+                    .collect(),
+                voices: languages.keys().map(|v| v.to_string()).collect(),
+                languages,
+            };
+        }
         VoiceList {
+            family: self.family,
+            languages: BTreeMap::new(),
+            language_voices: BTreeMap::new(),
+            unavailable: BTreeMap::new(),
             default_voice: self.default_voice.clone(),
             voices: self
                 .presets
@@ -152,6 +337,106 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn presets_need_no_references_and_reject_higgs_controls() -> Result<()> {
+        let cfg: Config = toml::from_str(
+            r#"
+            model_family="kokoro"
+            voice_dir="/missing"
+            model="/missing.gguf"
+        "#,
+        )?;
+        let voices = Library::configured(&cfg, true)?.list();
+        assert_eq!(voices.default_voice, "af_heart");
+        assert_eq!(voices.voices.len(), 54);
+        assert_eq!(voices.languages["zm_yunxia"], "zh");
+        for id in &voices.voices {
+            let speech = serde_json::from_value(json!({"text":"test","voice":id,"volume":80}))?;
+            assert!(voices.validate(&speech).is_ok());
+        }
+        for (key, value) in [
+            ("pitch", "high"),
+            ("style", "whispering"),
+            ("speed", "fast"),
+            ("emotion", "elation"),
+            ("sfx", "laughter"),
+        ] {
+            let speech = serde_json::from_value(json!({"text":"test",(key):value}))?;
+            assert_eq!(voices.validate(&speech), Err(Failure::UnsupportedControl));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn language_selection_and_explicit_overrides() -> Result<()> {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            model_family="kokoro"
+            model="mock.gguf"
+            voice_dir="/unused"
+            kokoro_voice="af_bella"
+        "#,
+        )?;
+        cfg.configure_languages(&language::LanguageOptions {
+            add_language: vec!["ja-JP".into(), "ja".into(), "zh".into()],
+            language_voice: vec!["ja=jm_kumo".into()],
+            ..Default::default()
+        })?;
+        assert_eq!(cfg.languages, ["en-us", "ja", "zh"]);
+        let list = Library::configured(&cfg, false)?.list();
+        let phrase = "先生帰るまでにお酒が抜けるかしら";
+        for (value, expected) in [
+            (json!({"text": phrase}), "jm_kumo"),
+            (json!({"text": "Tests passed."}), "af_bella"),
+            (json!({"text": "所有测试都通过了。"}), "zf_xiaobei"),
+            (json!({"text": "先生", "language":"JA-jp"}), "jm_kumo"),
+            (
+                json!({"text": phrase, "voice":"jf_alpha", "language":"en"}),
+                "jf_alpha",
+            ),
+            (json!({"text": "Un test", "language":"fr"}), "ff_siwis"),
+            (json!({"text": "सभी परीक्षण सफल रहे।"}), "hf_alpha"),
+        ] {
+            let mut speech = serde_json::from_value(value)?;
+            list.resolve(&mut speech).unwrap();
+            assert_eq!(speech.voice.as_deref(), Some(expected));
+        }
+        let mut unsupported = serde_json::from_value(json!({"text":"Hallo", "language":"de"}))?;
+        assert_eq!(
+            list.resolve(&mut unsupported),
+            Err(Failure::UnsupportedLanguage)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_model_reports_missing_dictionary_before_speech() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cfg: Config = toml::from_str(
+            r#"
+            model_family="kokoro"
+            model="unused"
+            voice_dir="/unused"
+        "#,
+        )?;
+        cfg.model = tmp.path().join("renamed.gguf");
+        fs::write(&cfg.model, b"GGUF mock resource paths g2p/ja.json")?;
+        let list = Library::configured(&cfg, true)?.list();
+        assert_eq!(list.unavailable.len(), 5);
+        assert_eq!(list.unavailable["jf_alpha"], Failure::MissingUnidic);
+        for value in [
+            json!({"text": "先生帰るまでにお酒が抜けるかしら"}),
+            json!({"text": "先生", "language":"ja"}),
+            json!({"text": "先生", "voice":"jf_alpha"}),
+        ] {
+            let mut speech = serde_json::from_value(value)?;
+            assert_eq!(list.resolve(&mut speech), Err(Failure::MissingUnidic));
+        }
+        fs::write(&cfg.model, b"GGUF g2p/ja.json unidic/dicrc unidic/sys.dic")?;
+        assert_eq!(crate::model::has_unidic(&cfg.model)?, Some(true));
+        Ok(())
+    }
 
     fn add(root: &Path, name: &str) -> Result<PathBuf> {
         let dir = root.join(name);

@@ -129,7 +129,9 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
             Kind::Binary => n.executable.clone(),
             Kind::Partial => unreachable!(),
             Kind::Marker => n.data.join("bin/.kirika-home"),
-            Kind::Model => new.models_dir.join(MODEL),
+            Kind::Model => new
+                .models_dir
+                .join(path.file_name().context("invalid weight filename")?),
             Kind::Personal | Kind::Lock => n.config.join(path.strip_prefix(&p.config)?),
             Kind::Log => n.logs.join(path.strip_prefix(&p.logs)?),
             Kind::Cache => n.cache.join(path.strip_prefix(&p.cache)?),
@@ -269,10 +271,13 @@ mod tests {
         }
         fs::copy("/bin/true", &p.executable)?;
         m.record(&p.executable, Kind::Binary)?;
-        let model = models.join(MODEL);
+        let model = models.join(HIGGS_FILE);
         fs::write(&model, b"test weights")?;
         m.record(&model, Kind::Model)?;
         m.model = Some(model.clone());
+        let second = models.join(KOKORO_FILE);
+        fs::write(&second, b"kokoro weights")?;
+        m.record(&second, Kind::Model)?;
         let config = p.config.join("config.toml");
         fs::write(&config, format!("model = {model:?}\n"))?;
         m.record(&config, Kind::Personal)?;
@@ -280,22 +285,23 @@ mod tests {
         let dest = tmp.path().join("shared");
         fs::create_dir(&dest)?;
         fs::write(dest.join("other.gguf"), b"unrelated")?;
-        fs::write(dest.join(MODEL), b"existing")?;
+        fs::write(dest.join(HIGGS_FILE), b"existing")?;
         let options = Options {
             move_models: Some(dest.clone()),
             yes: true,
             ..Default::default()
         };
         assert!(relocate(&p, &options).is_err());
-        assert_eq!(fs::read(dest.join(MODEL))?, b"existing");
+        assert_eq!(fs::read(dest.join(HIGGS_FILE))?, b"existing");
         assert!(model.exists());
-        fs::remove_file(dest.join(MODEL))?;
+        fs::remove_file(dest.join(HIGGS_FILE))?;
         relocate(&p, &options)?;
         let m = Manifest::load(&p)?;
         assert!(m.shared_model());
-        assert!(!model.exists());
-        assert_eq!(m.model, Some(dest.join(MODEL)));
-        assert_eq!(fs::read(dest.join(MODEL))?, b"test weights");
+        assert!(!model.exists() && !second.exists());
+        assert_eq!(fs::read(dest.join(KOKORO_FILE))?, b"kokoro weights");
+        assert_eq!(m.model, Some(dest.join(HIGGS_FILE)));
+        assert_eq!(fs::read(dest.join(HIGGS_FILE))?, b"test weights");
         assert_eq!(fs::read(dest.join("other.gguf"))?, b"unrelated");
         assert!(fs::read_to_string(config)?.contains("shared/"));
         Ok(())

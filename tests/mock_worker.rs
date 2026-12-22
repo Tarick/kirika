@@ -470,7 +470,7 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
     let root = tmp.path();
     profile(root)?;
     let model = root.join("model.gguf");
-    fs::write(&model, b"GGUF synthetic test file with no weights")?;
+    model_file(&model, "higgs_audio_tts")?;
     let home = root.join("app");
     let command = || {
         let mut c = configured(root);
@@ -491,6 +491,34 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
     );
     let voice = home.join("voices/test/reference.wav");
     ensure!(voice.is_file() && home.join("config/token").is_file());
+    let config = home.join("config/config.toml");
+    let previous = fs::read(&config)?;
+    let kokoro = root.join("small.gguf");
+    model_file(&kokoro, "kokoro_tts")?;
+    let change = || {
+        let mut c = command();
+        c.args(["setup", "--backend", "cpu", "--model"])
+            .arg(&kokoro)
+            .arg("--yes");
+        c
+    };
+    let preferences = home.join("config/notifications.toml");
+    fs::write(&preferences, "invalid TOML =")?;
+    let failure = change().output().await?;
+    ensure!(!failure.status.success() && fs::read(&config)? == previous);
+    ensure!(
+        String::from_utf8_lossy(&failure.stdout).contains("notifications_config [failed]"),
+        "{}",
+        String::from_utf8_lossy(&failure.stderr)
+    );
+    fs::remove_file(preferences)?;
+    let success = change().output().await?;
+    ensure!(
+        success.status.success(),
+        "{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    ensure!(fs::read_to_string(config)?.contains("model_family = \"kokoro\"") && voice.is_file());
     let out = command()
         .args(["uninstall", "--purge", "--yes"])
         .output()
@@ -507,5 +535,147 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
     );
     ensure!(!voice.exists() && !home.join("config/token").exists());
     ensure!(root.join("audiocpp_server").is_file() && model.is_file());
+    Ok(())
+}
+
+fn model_file(path: &Path, family: &str) -> Result<()> {
+    let mut bytes = b"GGUF".to_vec();
+    bytes.resize(24, 0);
+    let key = "audiocpp.model_spec.family";
+    bytes.extend((key.len() as u64).to_le_bytes());
+    bytes.extend(key.as_bytes());
+    bytes.extend(8u32.to_le_bytes());
+    bytes.extend((family.len() as u64).to_le_bytes());
+    bytes.extend(family.as_bytes());
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds Unix and loopback sockets"]
+async fn switch_families_and_keep_the_original_voice() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let path = root.join("config/kirika/config.toml");
+    let legacy = fs::read(&path)?;
+    let reference = root.join("data/kirika/voices/test/reference.wav");
+    let original = fs::read(&reference)?;
+    let new = root.join("renamed.gguf");
+    model_file(&new, "kokoro_tts")?;
+    model_file(&root.join("model.gguf"), "higgs_audio_tts")?;
+    let switch = || {
+        let mut cmd = configured(root);
+        cmd.args([
+            "init",
+            "--backend",
+            "cpu",
+            "--voice",
+            "af_bella",
+            "--languages",
+            "en,ja",
+            "--language-voice",
+            "ja=jm_kumo",
+            "--model",
+        ])
+        .arg(&new);
+        cmd
+    };
+    let mismatch = switch().args(["--model-family", "higgs"]).output().await?;
+    ensure!(!mismatch.status.success() && fs::read(&path)? == legacy);
+    let failed = switch().env("MOCK_NO_KOKORO", "1").output().await?;
+    ensure!(!failed.status.success() && fs::read(&path)? == legacy);
+    let failed_probe = switch().env("MOCK_NO_JAPANESE", "1").output().await?;
+    ensure!(!failed_probe.status.success() && fs::read(&path)? == legacy);
+    ensure!(String::from_utf8_lossy(&failed_probe.stderr).contains("Speech test for ja failed"));
+    let out = switch().output().await?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let config = fs::read_to_string(&path)?;
+    ensure!(config.contains("kokoro") && !config.contains("Mock GPU"));
+    let (server, port) = start(root, &[]).await?;
+    wait_ready(root, &port).await?;
+    let info = cli(root, &port, &["status"]).await?;
+    ensure!(
+        info["backend"] == "cpu" && info["model_family"] == "kokoro",
+        "{info}"
+    );
+    let catalog = cli(root, &port, &["list-voices"]).await?;
+    ensure!(
+        catalog["default_voice"] == "af_bella" && catalog["voices"].as_array().unwrap().len() == 54
+    );
+    ensure!(catalog["languages"]["jf_alpha"] == "ja");
+    ensure!(catalog["language_voices"]["ja"] == "jm_kumo");
+    let japanese = "先生帰るまでにお酒が抜けるかしら";
+    let out = configured(root)
+        .args(["speak", "--http", "--port", &port, "--output"])
+        .arg(root.join("japanese.wav"))
+        .arg(japanese)
+        .output()
+        .await?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = configured(root)
+        .args([
+            "speak",
+            "--http",
+            "--port",
+            &port,
+            "--emotion",
+            "awe",
+            "Unsupported delivery",
+        ])
+        .output()
+        .await?;
+    ensure!(!out.status.success());
+    let dest = root.join("voice.wav");
+    let out = configured(root)
+        .args([
+            "speak", "--http", "--port", &port, "--voice", "am_echo", "--output",
+        ])
+        .arg(&dest)
+        .arg("Kokoro test")
+        .output()
+        .await?;
+    ensure!(
+        out.status.success() && dest.is_file(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stop(server).await?;
+    let log = fs::read_to_string(root.join("requests.jsonl"))?;
+    ensure!(!log.contains("Unsupported delivery"));
+    let automatic: Value =
+        serde_json::from_str(log.lines().find(|l| l.contains(japanese)).unwrap())?;
+    ensure!(automatic["voice"] == "jm_kumo");
+    let probe: Value = serde_json::from_str(
+        log.lines()
+            .find(|l| l.contains("テストがすべて成功しました。"))
+            .unwrap(),
+    )?;
+    ensure!(probe["voice"] == "jm_kumo");
+    let req: Value =
+        serde_json::from_str(log.lines().find(|l| l.contains("Kokoro test")).unwrap())?;
+    ensure!(req["voice"] == "am_echo" && req["model"] == "kokoro");
+    let restored = configured(root)
+        .args(["init", "--backend", "gpu", "--model"])
+        .arg(root.join("model.gguf"))
+        .output()
+        .await?;
+    ensure!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    ensure!(
+        fs::read(reference)? == original
+            && fs::read_to_string(path)?.contains("model_family = \"higgs\"")
+    );
     Ok(())
 }

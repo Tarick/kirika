@@ -1,4 +1,4 @@
-//! Resolve a requested policy to one verified GPU before loading model weights.
+//! Resolve a requested policy to one verified device before loading model weights.
 use crate::Config;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
@@ -16,6 +16,8 @@ use tokio::{process::Command, time::timeout};
 pub enum Mode {
     #[default]
     Auto,
+    Gpu,
+    Cpu,
     Cuda,
     Vulkan,
 }
@@ -23,6 +25,7 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
+    Cpu,
     Cuda,
     Vulkan,
 }
@@ -30,6 +33,7 @@ pub enum Backend {
 impl Backend {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Cpu => "cpu",
             Self::Cuda => "cuda",
             Self::Vulkan => "vulkan",
         }
@@ -37,14 +41,19 @@ impl Backend {
 
     fn engine(self, cfg: &Config) -> Result<&Path> {
         match self {
+            // The portable Vulkan distribution ships with CPU support.
+            Self::Cpu => cfg
+                .engine
+                .as_deref()
+                .or(cfg.vulkan_engine.as_deref())
+                .or(cfg.cuda_engine.as_deref()),
             Self::Cuda => cfg.cuda_engine.as_deref(),
             Self::Vulkan => cfg.vulkan_engine.as_deref(),
         }
         .or(cfg.engine.as_deref())
         .with_context(|| {
             format!(
-                "no {} worker configured, use init --{}-engine",
-                self.name(),
+                "no {} worker configured, run setup or init --engine",
                 self.name()
             )
         })
@@ -60,6 +69,14 @@ pub struct Device {
     name: String,
     pub description: String,
     pub pci_bus_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Memory {
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
 }
 
 impl Device {
@@ -73,6 +90,9 @@ impl Device {
     }
 
     fn usable(&self, backend: Backend) -> bool {
+        if backend == Backend::Cpu {
+            return self.kind == "cpu" && self.backend == "cpu";
+        }
         let desc = self.description.to_ascii_lowercase();
         self.kind == "gpu"
             && self.backend == backend.name()
@@ -206,13 +226,49 @@ fn choose(
     }))
 }
 
+impl Mode {
+    pub fn effective(self, family: crate::Family, device: Option<&str>) -> Result<Self> {
+        if self == Self::Cpu {
+            ensure!(device.is_none(), "--backend cpu conflicts with --device");
+            ensure!(
+                family.spec().supports_cpu,
+                "{} does not support CPU inference",
+                family.spec().id
+            );
+        }
+        if self == Self::Auto && family == crate::Family::Kokoro && device.is_none() {
+            return Ok(Self::Cpu);
+        }
+        Ok(self)
+    }
+}
+
 impl Runtime {
     pub fn command(&self) -> Result<Command> {
         command(&self.engine)
     }
 
     pub async fn resolve(cfg: &Config) -> Result<Self> {
-        Self::select(cfg.backend, cfg.device.as_deref(), |b| probe(cfg, b)).await
+        let mode = cfg
+            .backend
+            .effective(cfg.model_family, cfg.device.as_deref())?;
+        let runtime = Self::discover(cfg, mode).await?;
+        if let Some(reason) = &runtime.fallback_reason {
+            eprintln!("Warning: {reason}. Using Vulkan on NVIDIA.");
+        }
+        let device = &runtime.device;
+        eprintln!(
+            "Requested {:?}, using {} on {} ({})",
+            cfg.backend,
+            runtime.backend.name(),
+            device.description,
+            device.pci_bus_id.as_deref().unwrap_or(&device.name)
+        );
+        Ok(runtime)
+    }
+
+    pub async fn discover(cfg: &Config, mode: Mode) -> Result<Self> {
+        Self::select(mode, cfg.device.as_deref(), |b| probe(cfg, b)).await
     }
 
     async fn select(
@@ -221,7 +277,8 @@ impl Runtime {
         discover: impl AsyncFn(Backend) -> Result<Probe>,
     ) -> Result<Self> {
         let order: &[Backend] = match mode {
-            Mode::Auto => &[Backend::Cuda, Backend::Vulkan],
+            Mode::Cpu => &[Backend::Cpu],
+            Mode::Gpu | Mode::Auto => &[Backend::Cuda, Backend::Vulkan],
             Mode::Cuda => &[Backend::Cuda],
             Mode::Vulkan => &[Backend::Vulkan],
         };
@@ -236,31 +293,26 @@ impl Runtime {
                 }
             };
             // Ambiguous selectors are user errors. Never resolve them by switching APIs.
-            let Some(mut runtime) = choose(detected, backend, selector, mode == Mode::Auto)? else {
+            let Some(mut runtime) = choose(
+                detected,
+                backend,
+                selector,
+                matches!(mode, Mode::Auto | Mode::Gpu),
+            )?
+            else {
                 issues.push(format!(
-                    "{name}: no hardware GPU matching {}",
+                    "{name}: no device matching {}",
                     selector.unwrap_or("any device")
                 ));
                 continue;
             };
             if backend == Backend::Vulkan && runtime.device.nvidia() && !issues.is_empty() {
-                let reason = issues.join(", ");
-                eprintln!("Warning: {reason}. Using Vulkan on NVIDIA.");
-                runtime.fallback_reason = Some(reason);
+                runtime.fallback_reason = Some(issues.join(", "));
             }
-            eprintln!(
-                "Requested {mode:?}, using {name} on {} ({})",
-                runtime.device.description,
-                runtime
-                    .device
-                    .pci_bus_id
-                    .as_deref()
-                    .unwrap_or(&runtime.device.name)
-            );
             return Ok(runtime);
         }
         bail!(
-            "No usable GPU for {mode:?}. {}. Check worker paths, runtime libraries, GPU drivers and --device.",
+            "No usable device for {mode:?}. {}. Check worker paths, supported backends and --device.",
             issues.join(", ")
         )
     }
@@ -269,6 +321,44 @@ impl Runtime {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn policy_keeps_gpu_selection_strict() -> Result<()> {
+        use crate::Family::{Higgs, Kokoro};
+        assert_eq!(Mode::Auto.effective(Kokoro, None)?, Mode::Cpu);
+        assert_eq!(Mode::Auto.effective(Kokoro, Some("gpu1"))?, Mode::Auto);
+        assert_eq!(Mode::Auto.effective(Higgs, None)?, Mode::Auto);
+        assert_eq!(Mode::Cpu.effective(Higgs, None)?, Mode::Cpu);
+        assert!(Mode::Cpu.effective(Kokoro, Some("gpu1")).is_err());
+        for mode in [Mode::Gpu, Mode::Cuda, Mode::Vulkan] {
+            assert_eq!(mode.effective(Kokoro, None)?, mode);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cpu_and_gpu_discovery_are_disjoint() -> Result<()> {
+        let cpu = Runtime::select(Mode::Cpu, None, async |b| {
+            assert_eq!(b, Backend::Cpu);
+            let mut p = inventory(b, &["CPU"]);
+            let device = &mut p.devices[0];
+            assert!(!device.usable(b));
+            device.kind = "cpu".into();
+            assert!(device.usable(b));
+            Ok(p)
+        })
+        .await?;
+        assert_eq!(cpu.backend, Backend::Cpu);
+        assert!(
+            Runtime::select(Mode::Gpu, None, async |b| {
+                assert_ne!(b, Backend::Cpu);
+                Ok(inventory(b, &[]))
+            })
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
 
     fn inventory(backend: Backend, descriptions: &[&str]) -> Probe {
         Probe {
@@ -279,6 +369,7 @@ pub(crate) mod tests {
                 .enumerate()
                 .map(|(i, desc)| Device {
                     backend: backend.name().into(),
+                    memory: None,
                     kind: "gpu".into(),
                     index: i as u32,
                     name: format!("{}{i}", backend.name()),
@@ -360,6 +451,7 @@ pub(crate) mod tests {
     async fn selects_amd_via_vulkan_and_respects_pci_identity() -> Result<()> {
         async fn mixed(backend: Backend) -> Result<Probe> {
             match backend {
+                Backend::Cpu => unreachable!(),
                 Backend::Cuda => both(backend).await,
                 Backend::Vulkan => Ok(inventory(
                     backend,
@@ -391,6 +483,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn ambiguity_is_an_error_even_when_vulkan_has_one_device() {
         let error = Runtime::select(Mode::Auto, Some("RTX"), async |b| match b {
+            Backend::Cpu => unreachable!(),
             Backend::Cuda => Ok(inventory(b, &["NVIDIA RTX", "NVIDIA RTX"])),
             Backend::Vulkan => both(b).await,
         })
