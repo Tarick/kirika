@@ -96,6 +96,57 @@ fn portable_client_round_trip_and_relocation() -> Result<()> {
 }
 
 #[test]
+fn shell_completions_follow_the_build_and_survive_until_uninstall() -> Result<()> {
+    let t = tempdir()?;
+    let root = t.path();
+    let data = root.join("user data");
+    let bash = data.join("bash-completion/completions/kirika");
+    let zsh = data.join("zsh/site-functions/_kirika");
+    let invoke = |args: &[&str]| ok(run(root, BIN, args).env("XDG_DATA_HOME", &data));
+    invoke(&["setup", "--client", "--yes"])?;
+    let script = fs::read_to_string(&bash)?;
+    assert!(script.contains("_kirika"));
+    assert!(fs::read_to_string(&zsh)?.starts_with("#compdef kirika"));
+    for path in [&bash, &zsh] {
+        let text = fs::read_to_string(path)?;
+        assert!(text.contains("speak") && text.contains("--dry-run"));
+        assert_eq!(text.contains("--simulate"), cfg!(feature = "server"));
+    }
+    fs::remove_file(&bash)?;
+    invoke(&["repair"])?;
+    assert_eq!(fs::read_to_string(&bash)?, script);
+    let preview = invoke(&["uninstall", "--dry-run"])?;
+    let plan = String::from_utf8(preview.stdout)?;
+    for path in [&bash, &zsh] {
+        assert!(plan.contains(&format!("Remove  {}", path.display())));
+        assert!(path.is_file());
+    }
+    invoke(&["uninstall", "--yes"])?;
+    assert!(!bash.exists() && !zsh.exists());
+    Ok(())
+}
+
+#[test]
+fn setup_and_removal_preserve_unowned_and_edited_completions() -> Result<()> {
+    let t = tempdir()?;
+    let root = t.path();
+    let bash = root.join(".local/share/bash-completion/completions/kirika");
+    let zsh = root.join(".local/share/zsh/site-functions/_kirika");
+    fs::create_dir_all(bash.parent().unwrap())?;
+    fs::write(&bash, "existing")?;
+    let args = ["setup", "--yes", "--client"];
+    ok(&mut run(root, BIN, &args))?;
+    fs::write(&zsh, "edited")?;
+    ok(&mut run(root, BIN, &args))?;
+    let out = run(root, BIN, &["uninstall", "--purge", "--yes"]).output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stdout)?.contains("changed or unsafe"));
+    assert_eq!(fs::read_to_string(&bash)?, "existing");
+    assert_eq!(fs::read_to_string(&zsh)?, "edited");
+    Ok(())
+}
+
+#[test]
 fn refuses_unowned_files_and_damaged_receipt() -> Result<()> {
     let t = tempdir()?;
     let root = t.path();

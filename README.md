@@ -48,7 +48,9 @@ Choose **Desktop** and select your languages. Setup recommends a model for your 
 | [Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M) | CPU or smaller GPU, up to 54 built-in voices | 190 MB, or 933 MB with Japanese |
 | [Higgs Audio v3 4B](https://huggingface.co/bosonai/higgs-tts-3-4b) | Multilingual speech, expressive delivery and custom voices on a larger GPU | 5.1 GB |
 
-Setup installs `kirika` in `~/.local/bin` by default. Add that directory to your `PATH` if needed. If you skipped [startup at login](docs/setup.md#optional-systemd-startup), run the server and leave it running.
+Setup installs `kirika` in `~/.local/bin` by default. Add that directory to your `PATH` if needed. For [Codex or Claude Code](docs/agents.md), choose MCP registration during setup. The first local tool call starts a shared background service. After 15 idle minutes, it releases the model and reloads it for the next speech request. No systemd or administrator access is needed for this mode.
+
+For a CLI-only test, start the server in a terminal if it isn’t already running.
 
 ```sh
 kirika serve
@@ -71,6 +73,7 @@ kirika speak --http --wait 'Your build is ready.'
 | See active and waiting jobs | `kirika queue` |
 | Check or cancel one job | `kirika status JOB_ID` or `kirika cancel JOB_ID` |
 | Stop all speech and clear the queue | `kirika stop` |
+| Shut down the on-demand HTTP service | `kirika shutdown` |
 | Mute for 30 minutes or resume early | `kirika mute --for 30m` or `kirika unmute` |
 | Save a WAV silently | `kirika speak --http --output build.wav 'Build complete.'` |
 | Diagnose a problem | `kirika doctor` |

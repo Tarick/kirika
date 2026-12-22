@@ -617,3 +617,20 @@ async fn mute_interrupts_active_audio_and_blocks_even_urgent_until_timeout() {
     assert_eq!(invalid["error"], "malformed_json");
     send(&app, post_request(r#"{"text":"a","text":"b"}"#, None), 422).await;
 }
+
+#[test]
+fn only_on_demand_servers_default_to_fifteen_minutes_idle() {
+    use clap::Parser;
+    for (args, expected) in [
+        (vec![], None),
+        (vec!["--on-demand"], Some(900)),
+        (vec!["--on-demand", "--idle-unload", "3m"], Some(180)),
+        (vec!["--idle-unload", "1h"], Some(3600)),
+    ] {
+        let cli = crate::Cli::try_parse_from(["kirika", "serve"].into_iter().chain(args)).unwrap();
+        let crate::Action::Serve(options) = cli.command else {
+            unreachable!()
+        };
+        assert_eq!(options.idle_unload, expected);
+    }
+}

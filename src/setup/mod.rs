@@ -1,5 +1,7 @@
 //! User-scoped installation. All privileged system packages stay outside Kirika.
 #[cfg(feature = "server")]
+pub(crate) mod demand;
+#[cfg(feature = "server")]
 mod desktop;
 mod integrations;
 mod manifest;
@@ -25,6 +27,13 @@ use std::{
 
 use crate::model::{HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE};
 
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Startup {
+    OnDemand,
+    Login,
+    Manual,
+}
+
 #[derive(Args, Default)]
 pub struct Options {
     #[cfg(feature = "server")]
@@ -37,7 +46,7 @@ pub struct Options {
     /// Prepare local inference without a desktop audio session.
     #[arg(long)]
     headless: bool,
-    /// Disable shortcuts and external integrations. Requires a custom home.
+    /// Disable shortcuts, shell completions and external integrations. Requires a custom home.
     #[arg(long,conflicts_with_all=["systemd","codex","claude"])]
     portable: bool,
     /// Store GGUF downloads here. Existing files remain user-owned.
@@ -56,7 +65,10 @@ pub struct Options {
     /// Download offline voice import tools (requires FFmpeg).
     #[arg(long)]
     with_import: bool,
-    /// Enable the user service at login.
+    /// Local service startup. New installations default to on-demand for MCP.
+    #[arg(long, value_enum, conflicts_with_all=["client", "systemd", "move_home", "move_models"])]
+    startup: Option<Startup>,
+    /// Enable the user service at login (same as --startup login).
     #[arg(long)]
     systemd: bool,
     /// Register the MCP adapter with Codex.
@@ -74,6 +86,12 @@ pub struct Options {
     /// Relocate a managed installation to a new directory.
     #[arg(long,conflicts_with_all=["models_dir","model"])]
     move_home: Option<PathBuf>,
+}
+
+impl Options {
+    fn login(&self) -> bool {
+        self.systemd || self.startup == Some(Startup::Login)
+    }
 }
 
 #[derive(Args)]
@@ -143,7 +161,7 @@ pub fn wizard(cli: &mut Cli) -> Result<()> {
             cli.home = Some(root.into());
         }
     }
-    if cli.home.is_some() && !o.portable && !o.systemd && !o.codex && !o.claude {
+    if cli.home.is_some() && !o.portable && !o.login() && !o.codex && !o.claude {
         o.portable = confirm("Portable installation without shortcuts or integrations?")?;
     }
     if cfg!(feature = "server") && !o.client {
@@ -159,8 +177,23 @@ pub fn wizard(cli: &mut Cli) -> Result<()> {
             }
         }
         o.with_import = o.with_import || confirm("Include offline voice import tools for Higgs?")?;
-        if !o.portable {
-            o.systemd = o.systemd || confirm("Start the service at login?")?;
+        if !o.systemd && o.startup.is_none() {
+            let choices = if o.portable {
+                "[o]n demand from MCP or [m]anually"
+            } else {
+                "[o]n demand from MCP, at [l]ogin (systemd) or [m]anually"
+            };
+            o.startup = match prompt(&format!(
+                "Start HTTP {choices}? [Enter keeps current, default on demand]"
+            ))?
+            .as_str()
+            {
+                "" => None,
+                "o" | "on-demand" => Some(Startup::OnDemand),
+                "l" | "login" if !o.portable => Some(Startup::Login),
+                "m" | "manual" => Some(Startup::Manual),
+                _ => bail!("unknown startup mode"),
+            };
         }
     }
     if (o.client || !cfg!(feature = "server")) && cli.server.is_none() {
@@ -322,6 +355,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     ensure!(
         !client
             || !(o.systemd
+                || o.startup.is_some()
                 || o.headless
                 || o.with_import
                 || o.model.is_some()
@@ -344,7 +378,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
     initial.portable |= o.portable;
     ensure!(
-        !initial.portable || !(o.systemd || o.codex || o.claude),
+        !initial.portable || !(o.login() || o.codex || o.claude),
         "portable installs do not register external integrations"
     );
     if let Some(dir) = o
@@ -360,6 +394,9 @@ pub async fn run(cli: Cli) -> Result<()> {
         initial.models_dir = dir;
     }
     eprintln!("Executable  {}", p.executable.display());
+    if !initial.portable {
+        eprintln!("Install Bash and Zsh completions");
+    }
     #[cfg(feature = "server")]
     let plan = if client {
         None
@@ -367,8 +404,10 @@ pub async fn run(cli: Cli) -> Result<()> {
         eprintln!("Models      {}", initial.models_dir.display());
         Some(selection::choose(&initial, &cli, o).await?)
     };
-    if o.systemd {
+    if o.login() {
         eprintln!("Enable systemd login service");
+    } else if o.startup.is_some() && initial.files.values().any(|e| e.kind == Kind::Service) {
+        eprintln!("Disable and remove the managed systemd login service");
     }
     if o.codex || o.claude {
         eprintln!("Register selected MCP integrations");
@@ -398,7 +437,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             }
         }
     }
-    let restart = integrations::pause(&initial)?;
+    let mut restart = integrations::pause(&initial)?;
     let _idle = worker_lock(&p)?;
     let mut m = initial;
     m.client = client;
@@ -408,6 +447,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     m.mkdir(&config)?;
     install_binary(&mut m, &env::current_exe()?)?;
     integrations::shortcut(&mut m)?;
+    integrations::completions(&mut m)?;
     drop(_idle);
     drop(guard);
     provision(
@@ -419,10 +459,12 @@ pub async fn run(cli: Cli) -> Result<()> {
     .await?;
     let _guard = Manifest::lock(&p)?;
     let mut m = Manifest::load(&p)?;
+    integrations::set_startup(&mut m, o, &mut restart)?;
     integrations::install(&mut m, o)?;
     drop(_guard);
     restart.resume()?;
-    if o.systemd || m.files.values().any(|e| e.kind == Kind::Service) && integrations::active()? {
+    let has_unit = m.files.values().any(|e| e.kind == Kind::Service);
+    if o.login() || has_unit && integrations::active()? {
         integrations::ready(&m)?;
     }
     eprintln!("Installed {}", p.executable.display());
@@ -430,9 +472,12 @@ pub async fn run(cli: Cli) -> Result<()> {
         eprintln!("Connect with kirika config --server HOST:PORT --token-file PATH");
     } else if client {
         eprintln!("Check the remote connection with kirika doctor --remote-only");
-    } else if !m.files.values().any(|e| e.kind == Kind::Service) {
+    } else if !has_unit {
+        if !m.manual_start {
+            eprintln!("MCP starts HTTP on first use and unloads the model after 15 minutes idle.");
+        }
         eprintln!(
-            "Start with {:?} serve{}",
+            "For foreground use run {:?} serve{}",
             p.executable,
             if m.headless { " --headless" } else { "" }
         );
@@ -503,6 +548,7 @@ pub async fn repair() -> Result<()> {
     m.marker()?;
     m.save()?;
     integrations::shortcut(&mut m)?;
+    integrations::completions(&mut m)?;
     drop(guard);
     let cli = <Cli as clap::Parser>::parse_from(["kirika", "setup", "--yes"]);
     provision(
@@ -636,7 +682,8 @@ fn worker_lock(p: &Paths) -> Result<Option<fs::File>> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     ensure!(file.metadata()?.is_file(), "invalid worker lock");
-    file.try_lock()
-        .context("stop the active Kirika worker and retry")?;
+    file.try_lock().context(
+        "stop the active Kirika worker and retry (use kirika shutdown for an on-demand service)",
+    )?;
     Ok(Some(file))
 }

@@ -163,6 +163,8 @@ pub fn configure(
 }
 
 pub struct Client {
+    #[cfg(feature = "server")]
+    pub(crate) local_profile: bool,
     pub(crate) http: reqwest::Client,
     pub(crate) base: Url,
     pub(crate) token_file: PathBuf,
@@ -206,7 +208,11 @@ impl Client {
         };
         let address = server.or(saved.server);
         let base = endpoint(address.as_deref().unwrap_or("127.0.0.1"), port)?;
-        let token_file = match token_file.or(saved.token_file) {
+        let token_file = token_file.or(saved.token_file);
+        // An explicit loopback destination may be an SSH tunnel.
+        #[cfg(feature = "server")]
+        let local_profile = address.is_none() && token_file.is_none();
+        let token_file = match token_file {
             Some(path) => path,
             None => token::default_path(&dir?),
         };
@@ -217,6 +223,8 @@ impl Client {
             .timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self {
+            #[cfg(feature = "server")]
+            local_profile,
             http,
             base,
             token_file,

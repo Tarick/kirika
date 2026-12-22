@@ -21,6 +21,8 @@ mod bench;
 #[cfg(feature = "server")]
 mod cache;
 #[cfg(feature = "server")]
+mod demand;
+#[cfg(feature = "server")]
 mod engine;
 #[cfg(feature = "server")]
 mod import;
@@ -131,7 +133,10 @@ enum Action {
         reset: bool,
     },
     /// Expose speech, voice discovery and queue controls over MCP stdio.
-    Mcp,
+    Mcp(mcp::Options),
+    #[cfg(feature = "server")]
+    /// Shut down the local HTTP service started on demand by MCP.
+    Shutdown,
     /// List the running server's voice names and default.
     ListVoices,
     /// Check local setup, credentials and server connectivity.
@@ -425,7 +430,7 @@ async fn run(cli: Cli) -> Result<()> {
             | Action::Mute { .. }
             | Action::Unmute
             | Action::Warmup
-            | Action::Mcp
+            | Action::Mcp(_)
             | Action::ListVoices
             | Action::Status { .. }
             | Action::Speak { http: true, .. }
@@ -459,7 +464,18 @@ async fn run(cli: Cli) -> Result<()> {
         Action::Doctor(ref opts) => doctor::run(opts, &cli).await,
         #[cfg(feature = "server")]
         Action::InspectVoice(opts) => doctor::inspect(opts).await,
-        Action::Mcp => mcp::run(client()?).await,
+        Action::Mcp(opts) => mcp::run(client()?, opts).await,
+        #[cfg(feature = "server")]
+        Action::Shutdown => {
+            ensure!(
+                cli.server.is_none()
+                    && cli.port.is_none()
+                    && cli.token_file.is_none()
+                    && cli.playback.is_none(),
+                "shutdown only applies to the local profile"
+            );
+            demand::shutdown().await
+        }
         Action::Queue => client()?.print(RequestKind::Queue).await,
         Action::Cancel { id } => client()?.print(RequestKind::Cancel(id)).await,
         Action::Stop => client()?.print(RequestKind::Stop).await,
@@ -517,7 +533,7 @@ async fn run_local(mut cli: Cli) -> Result<()> {
         .append(true)
         .open(dir.join("worker.lock"))?;
     lock.try_lock()
-        .context("another Kirika command holds the worker lock")?;
+        .context("another Kirika command holds the worker lock (use kirika shutdown for an on-demand service)")?;
     if new_lock {
         setup::written(&dir.join("worker.lock"), setup::Kind::Lock, true);
     }
@@ -638,7 +654,7 @@ async fn main() -> Result<()> {
     paths::select(cli.home.clone())?;
     // Leave SIGINT and SIGTERM at their defaults for the stdio adapter.
     // Tokio shutdown would wait for an uncancellable terminal read to finish.
-    if matches!(cli.command, Action::Mcp) {
+    if matches!(cli.command, Action::Mcp(_)) {
         return run(cli).await;
     }
     #[cfg(feature = "server")]

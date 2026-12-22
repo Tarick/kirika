@@ -48,8 +48,12 @@ pub struct Options {
     /// Maximum waiting notifications, in addition to the one being processed.
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=256))]
     queue_capacity: u16,
+    /// Background service managed by local MCP adapters.
+    #[arg(long, hide = true, conflicts_with = "simulate")]
+    on_demand: bool,
     /// Release worker memory after this much idle time, e.g. 15m. Reload on demand.
-    #[arg(long, conflicts_with="simulate",value_parser=crate::protocol::duration_seconds,value_name="DURATION")]
+    #[arg(long, conflicts_with="simulate",value_parser=crate::protocol::duration_seconds,value_name="DURATION",
+          default_value_if("on_demand", "true", "15m"))]
     idle_unload: Option<u64>,
     #[command(flatten)]
     simulation: Simulation,
@@ -79,6 +83,11 @@ pub async fn serve(dir: &FsPath, port: u16, opts: &Options, cfg: Option<Config>)
     let (queue, mut consumer) =
         Queue::configured(opts.queue_capacity.into(), &pipeline, Delivery::load(dir)?)?;
     consumer.idle_unload = opts.idle_unload.map(std::time::Duration::from_secs);
+    let control = opts
+        .on_demand
+        .then(|| crate::demand::listen(dir))
+        .transpose()?;
+    let mut shutdown_peer = None;
     let mode = queue.mode();
     let app = router(queue, secret);
     eprintln!(
@@ -88,6 +97,10 @@ pub async fn serve(dir: &FsPath, port: u16, opts: &Options, cfg: Option<Config>)
     let result = tokio::select! {
         result = axum::serve(listener, app) => result.context("serve HTTP"),
         result = consumer.run(&mut pipeline) => result,
+        peer = crate::demand::wait_for_shutdown(control) => {
+            shutdown_peer = Some(peer?);
+            Ok(())
+        }
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = term.recv() => Ok(()),
     };
@@ -95,6 +108,7 @@ pub async fn serve(dir: &FsPath, port: u16, opts: &Options, cfg: Option<Config>)
         live.shutdown().await;
     }
     eprintln!("Stopped Kirika. Pending notifications discarded.");
+    drop(shutdown_peer);
     result
 }
 

@@ -679,3 +679,166 @@ async fn switch_families_and_keep_the_original_voice() -> Result<()> {
     );
     Ok(())
 }
+
+#[path = "fixtures/mcp.rs"]
+mod mcp;
+
+#[tokio::test]
+#[ignore = "binds a loopback TCP listener and Unix sockets"]
+async fn concurrent_mcp_sessions_share_one_detached_service() -> Result<()> {
+    use mcp::Adapter;
+    use serde_json::json;
+
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    profile(root)?;
+    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port()
+        .to_string();
+    let log = root.join("state/kirika/service.log");
+    let launch = || {
+        let mut cmd = configured(root);
+        cmd.args(["mcp", "--port", &port]);
+        cmd
+    };
+    let version = "2025-11-25";
+    for cmd in [
+        launch().arg("--no-start"),
+        launch().env("KIRIKA_SERVER", "127.0.0.1"),
+        launch().arg("--token-file").arg(root.join("private")),
+    ] {
+        let mut adapter = Adapter::launch(cmd, version).await?;
+        let error = adapter.call("list_voices", json!({}), true).await?;
+        assert_eq!(error["error"], "credential_unavailable");
+        adapter.close().await?;
+        assert!(!log.exists());
+    }
+    let mut a = Adapter::launch(&mut launch(), version).await?;
+    let mut b = Adapter::launch(&mut launch(), version).await?;
+    a.rpc("tools/list", json!({})).await?;
+    assert!(!log.exists());
+    let run = timeout(Duration::from_secs(30), async {
+        let (voices, receipt) = tokio::try_join!(
+            a.call("list_voices", json!({}), false),
+            b.call("speak", json!({"text":"Shared server","wait":true}), false)
+        )?;
+        ensure!(voices["default_voice"] == "test", "{voices}");
+        ensure!(receipt["state"] == "played", "{receipt}");
+        a.close().await?;
+        b.close().await?;
+        let status = cli(root, &port, &["status"]).await?;
+        ensure!(status["ready"] == true);
+        let text = fs::read_to_string(&log)?;
+        ensure!(
+            text.matches("Kirika listening").count() == 1 && !text.contains("worker lock"),
+            "{text}"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    let stopped = configured(root).arg("shutdown").status().await?;
+    run??;
+    ensure!(stopped.success());
+    ensure!(std::net::TcpStream::connect(("127.0.0.1", port.parse()?)).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds a loopback TCP listener and Unix sockets"]
+async fn setup_persists_manual_and_on_demand_startup_in_a_custom_home() -> Result<()> {
+    use mcp::Adapter;
+    use serde_json::json;
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    profile(root)?;
+    let model = root.join("model.gguf");
+    model_file(&model, "higgs_audio_tts")?;
+    let home = root.join("app");
+    let command = || {
+        let mut cmd = configured(root);
+        cmd.env("HOME", root).arg("--home").arg(&home);
+        cmd
+    };
+    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port()
+        .to_string();
+    let log = home.join("logs/service.log");
+    for mode in ["manual", "on-demand"] {
+        let out = command()
+            .args([
+                "setup",
+                "--yes",
+                "--portable",
+                "--headless",
+                "--startup",
+                mode,
+                "--engine",
+            ])
+            .arg(root.join("audiocpp_server"))
+            .arg("--model")
+            .arg(&model)
+            .output()
+            .await?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut adapter =
+            Adapter::launch(command().args(["mcp", "--port", &port]), "2025-11-25").await?;
+        let response = adapter
+            .call("list_voices", json!({}), mode == "manual")
+            .await?;
+        adapter.close().await?;
+        if mode == "manual" {
+            assert_eq!(response["error"], "service_unreachable");
+            assert!(!log.exists());
+        } else {
+            let status = command().args(["status", "--port", &port]).output().await?;
+            ensure!(command().arg("shutdown").status().await?.success());
+            assert!(log.is_file());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&status.stdout)?["output"],
+                "headless"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "probes a loopback TCP port"]
+async fn invalid_credentials_prevent_launch_and_a_failed_start_can_be_retried() -> Result<()> {
+    use serde_json::json;
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    profile(root)?;
+    let config = root.join("config/kirika");
+    let token = config.join("token");
+    let log = root.join("state/kirika/service.log");
+    fs::write(&token, "invalid")?;
+    fs::write(config.join("config.toml"), "invalid TOML =")?;
+    let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+        .local_addr()?
+        .port()
+        .to_string();
+    let mut adapter = mcp::Adapter::launch(
+        configured(root).args(["mcp", "--port", &port]),
+        "2025-11-25",
+    )
+    .await?;
+    let error = adapter.call("list_voices", json!({}), true).await?;
+    assert_eq!(error["error"], "credential_unavailable");
+    assert!(!log.exists());
+    fs::remove_file(token)?;
+    let failure = adapter.call("list_voices", json!({}), true).await?;
+    assert_eq!(failure["error"], "service_start_failed");
+    assert!(fs::read_to_string(&log)?.contains("read Kirika config"));
+    profile(root)?;
+    adapter.call("list_voices", json!({}), false).await?;
+    ensure!(configured(root).arg("shutdown").status().await?.success());
+    adapter.close().await?;
+    Ok(())
+}

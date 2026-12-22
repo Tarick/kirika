@@ -20,6 +20,7 @@ agent-tests = ["server"]
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.6"
 getrandom = "0.4"
 hound = "3.5"
 http = "1"

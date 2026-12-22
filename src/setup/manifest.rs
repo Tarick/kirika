@@ -26,6 +26,7 @@ pub enum Kind {
     Voice,
     Log,
     Shortcut,
+    Completion,
     Service,
 }
 
@@ -48,6 +49,9 @@ pub struct Manifest {
     pub model: Option<PathBuf>,
     pub client: bool,
     pub headless: bool,
+    // Omit the default to preserve the checksum of existing v1 receipts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_start: bool,
     pub portable: bool,
     pub with_import: bool,
     pub files: BTreeMap<PathBuf, Entry>,
@@ -189,6 +193,7 @@ impl Manifest {
             model: None,
             client: false,
             headless: false,
+            manual_start: false,
             portable: false,
             with_import: false,
             files: BTreeMap::new(),
@@ -290,6 +295,12 @@ impl Manifest {
             Kind::Binary => path == p.executable,
             Kind::Marker => p.home.is_some() && path == p.data.join("bin/.kirika-home"),
             Kind::Shortcut => !self.portable && p.home.is_some() && path == paths::shortcut()?,
+            Kind::Completion => {
+                !self.portable
+                    && integrations::completion_paths()?
+                        .iter()
+                        .any(|(_, p)| p == path)
+            }
             Kind::Service => !self.portable && path == unit()?,
             Kind::Worker => path.starts_with(p.data.join("engines")),
             Kind::Import => path.starts_with(p.data.join("import")),

@@ -38,12 +38,25 @@ Setup [recommends a model and hardware](#choose-a-model-and-hardware) and checks
 
 The default executable is `~/.local/bin/kirika`. Add `~/.local/bin` to your `PATH` if necessary. The examples below use `kirika` for the installed binary.
 
-If you skipped automatic startup, run `kirika serve` on the desktop or `kirika serve --headless` on a headless machine. From another terminal on a desktop, try
+For a CLI test, if the service isn’t already running, run `kirika serve` on the desktop or `kirika serve --headless` on a headless machine. From another terminal on a desktop, try
 
 ```sh
 kirika status
 kirika speak --http "Installation completed."
 ```
+
+### Shell completions
+
+Desktop and client setup generate Bash and Zsh completions for the installed binary. Setup uses `$XDG_DATA_HOME` (default `~/.local/share`) even with a custom `--home`. It leaves shell startup files alone. Run `kirika repair` to restore missing scripts.
+
+- **Bash** loads `bash-completion/completions/kirika` automatically when `bash-completion` is enabled. Otherwise run `source "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/kirika"` in the current shell.
+- **Zsh** looks for `_kirika` on `fpath`. If needed, add the following line to `~/.zshrc` before `compinit` or your shell framework starts.
+
+```zsh
+fpath=("${XDG_DATA_HOME:-$HOME/.local/share}/zsh/site-functions" $fpath)
+```
+
+If you don't already initialize Zsh completion, follow that line with `autoload -Uz compinit && compinit`. Open a new shell and try `kirika spe` followed by Tab.
 
 ## Choose a model and hardware
 
@@ -134,7 +147,7 @@ Use `--yes` to accept setup defaults and required downloads without prompts. Opt
 | `--models-dir DIR` | Store GGUF weights separately. A pre-existing custom directory is treated as shared. |
 | `--model FILE` | Read an existing GGUF in place. Kirika leaves the original file alone. |
 | `--home DIR` | Keep the executable, configuration, voices, engines, import tools, models, logs, cache and state under one private directory. Use a dedicated location outside the checkout. |
-| `--portable --home DIR` | Also skip the command shortcut, systemd and MCP registrations. Run `DIR/bin/kirika` directly. Temporary worker sockets still use the OS runtime directory. |
+| `--portable --home DIR` | Also skip the command shortcut, shell completions, systemd and MCP registrations. Run `DIR/bin/kirika` directly. Temporary worker sockets still use the OS runtime directory. |
 
 The installed executable discovers its custom home when invoked through a shortcut or agent. Explicit flags take priority over `KIRIKA_HOME`, `KIRIKA_MODEL` and `KIRIKA_MODELS_DIR`, followed by saved settings and defaults. Use absolute paths in environment variables. Run `kirika paths` or `kirika paths --json` to check the effective locations. Use real directories without symlink components for managed paths.
 
@@ -165,6 +178,18 @@ kirika inspect-voice assistant --preview --emotion happy
 
 `inspect-voice` is a local desktop command. Omit the voice name to inspect the default. Its JSON includes reference details, transcripts and import metadata, which can contain private paths or speech. `--preview` plays an installed recording through PipeWire without synthesizing speech. Add `--emotion happy` or another installed expressive reference to preview that recording.
 
+## Service startup
+
+Choose a mode in the setup wizard or use `kirika setup --startup MODE`. Setup keeps the existing mode when you omit the option and accept the prompt default.
+
+| Mode | Behavior |
+| --- | --- |
+| `on-demand` (default) | The first [local MCP tool call](agents.md#on-demand-startup) launches one shared service. After 15 idle minutes the worker unloads. No systemd required. |
+| `login` | Install and enable the systemd user unit. Equivalent to `--systemd`. |
+| `manual` | Start `kirika serve` yourself. MCP only connects to an existing server. |
+
+CLI commands such as `kirika status` and `kirika speak --http` require a running service in all modes. Before changing modes or updating a model, run `kirika shutdown` for an on-demand service or press Ctrl+C in a foreground server. Switching away from login mode through setup disables and removes Kirika’s managed user unit.
+
 ## Optional systemd startup
 
 Choose startup at login in the wizard or run `kirika setup --systemd`.
@@ -194,7 +219,7 @@ ExecStart=
 ExecStart=%h/.local/bin/kirika serve --bind 0.0.0.0
 ```
 
-To [disable login startup](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html) and return to the foreground workflow, run
+For a setup-managed installation, use `kirika setup --startup manual` or `kirika setup --startup on-demand`. For a manually installed unit, to [disable login startup](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html) and return to the foreground workflow, run
 
 ```sh
 systemctl --user disable --now kirika.service
@@ -221,7 +246,7 @@ kirika uninstall --remove-models
 kirika uninstall --purge
 ```
 
-- **Default removal** removes the installed executable, workers, import tools, managed cache, partial downloads and installer-created integrations. It keeps weights, settings, credentials, logs and voices for reinstall.
+- **Default removal** removes the installed executable, workers, import tools, managed cache, partial downloads, unmodified completion scripts and installer-created integrations. It keeps weights, settings, credentials, logs and voices for reinstall.
 - **`--remove-models`** also removes weights downloaded into private storage.
 - **`--purge`** additionally removes tracked personal files. Voice references require a second confirmation. For unattended purge with voices use `--purge --yes --confirm-voices`. Add `--dry-run` to preview any mode.
 

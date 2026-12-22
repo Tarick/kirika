@@ -40,8 +40,18 @@ struct Status {
 #[schemars(extend("properties" = {}))]
 struct ListVoices {}
 
+#[derive(clap::Args)]
+pub struct Options {
+    /// Only connect to an already running HTTP service.
+    #[cfg(feature = "server")]
+    #[arg(long)]
+    no_start: bool,
+}
+
 struct Adapter {
     client: Client,
+    #[cfg(feature = "server")]
+    auto_start: bool,
 }
 
 fn failure(code: &str, message: &str) -> CallToolResult {
@@ -122,6 +132,12 @@ impl Adapter {
     }
 
     async fn forward(&self, request: RequestKind) -> CallToolResult {
+        #[cfg(feature = "server")]
+        if self.auto_start
+            && let Err(err) = crate::demand::ensure_running(&self.client).await
+        {
+            return failure("service_start_failed", &format!("{err:#}"));
+        }
         // Re-read the credential on each call so a running adapter can outlive a server restart.
         let notify = matches!(request, RequestKind::Notify { .. });
         match self.client.request(request).await {
@@ -164,8 +180,17 @@ impl ServerHandler for Adapter {
     }
 }
 
-pub async fn run(client: Client) -> Result<()> {
-    let service = Adapter { client }.serve(stdio_pipes()).await?;
+pub async fn run(client: Client, options: Options) -> Result<()> {
+    let Options {
+        #[cfg(feature = "server")]
+        no_start,
+    } = options;
+    let adapter = Adapter {
+        #[cfg(feature = "server")]
+        auto_start: client.local_profile && !no_start,
+        client,
+    };
+    let service = adapter.serve(stdio_pipes()).await?;
     service.waiting().await?;
     Ok(())
 }

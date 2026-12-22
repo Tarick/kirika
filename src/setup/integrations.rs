@@ -1,4 +1,50 @@
 use super::*;
+use clap::CommandFactory;
+use clap_complete::Shell;
+
+pub(super) fn completion_paths() -> Result<[(Shell, PathBuf); 2]> {
+    let data = paths::standard("XDG_DATA_HOME", ".local/share")?;
+    Ok([
+        (Shell::Bash, data.join("bash-completion/completions/kirika")),
+        (Shell::Zsh, data.join("zsh/site-functions/_kirika")),
+    ])
+}
+
+pub fn completions(m: &mut Manifest) -> Result<()> {
+    if m.portable {
+        return Ok(());
+    }
+    for (shell, path) in completion_paths()? {
+        let mut script = Vec::new();
+        clap_complete::generate(shell, &mut Cli::command(), "kirika", &mut script);
+        let missing = absent(&path)?;
+        if !missing {
+            let Some(entry) = m.files.get(&path).filter(|e| e.kind == Kind::Completion) else {
+                eprintln!("Keeping existing {}", path.display());
+                continue;
+            };
+            if entry.check(&path).is_err() {
+                eprintln!("Keeping modified {}", path.display());
+                continue;
+            }
+            if entry.digest == manifest::digest(&script[..])? {
+                continue;
+            }
+        }
+        let parent = path.parent().unwrap();
+        m.mkdir(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&script)?;
+        if missing {
+            tmp.persist_noclobber(&path)?;
+        } else {
+            tmp.persist(&path)?;
+        }
+        m.record(&path, Kind::Completion)?;
+        m.save()?;
+    }
+    Ok(())
+}
 
 pub fn shortcut(m: &mut Manifest) -> Result<()> {
     if m.portable || m.paths.home.is_none() {
@@ -121,8 +167,28 @@ fn register(m: &mut Manifest, tool: &str) -> Result<()> {
     }
 }
 
+pub fn set_startup(m: &mut Manifest, o: &Options, restart: &mut Restart) -> Result<()> {
+    if !o.login() && o.startup.is_none() {
+        return Ok(());
+    }
+    m.manual_start = o.startup == Some(Startup::Manual);
+    if !o.login()
+        && let Some((unit, entry)) = m.files.iter().find(|(_, e)| e.kind == Kind::Service)
+    {
+        disable(m, unit)?;
+        if !absent(unit)? {
+            entry.remove(unit)?;
+        }
+        restart.0 = false;
+        m.files.retain(|_, e| e.kind != Kind::Service);
+        m.save()?;
+        return checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
+    }
+    m.save()
+}
+
 pub fn install(m: &mut Manifest, o: &Options) -> Result<()> {
-    if o.systemd {
+    if o.login() {
         service(m)?;
     }
     if o.codex {
@@ -144,18 +210,22 @@ pub fn restore(m: &mut Manifest) -> Result<()> {
     Ok(())
 }
 
+fn disable(m: &Manifest, unit: &Path) -> Result<()> {
+    if let Some(e) = m.files.get(unit)
+        && !absent(unit)?
+    {
+        e.check(unit)?;
+        verify_unit(unit)?;
+        checked(Command::new("systemctl").args(["--user", "disable", "--now", "kirika.service"]))?;
+    }
+    Ok(())
+}
+
 pub fn detach(m: &mut Manifest) -> Result<()> {
     if m.portable {
         return Ok(());
     }
-    let unit = manifest::unit()?;
-    if let Some(e) = m.files.get(&unit)
-        && !absent(&unit)?
-    {
-        e.check(&unit)?;
-        verify_unit(&unit)?;
-        checked(Command::new("systemctl").args(["--user", "disable", "--now", "kirika.service"]))?;
-    }
+    disable(m, &manifest::unit()?)?;
     for tool in m.integrations.clone() {
         match registration(&tool, &m.paths.executable)? {
             Some(true) => {
@@ -175,16 +245,20 @@ pub fn detach(m: &mut Manifest) -> Result<()> {
     Ok(())
 }
 
+pub(super) const SHOW_UNIT: [&str; 5] = [
+    "--user",
+    "show",
+    "--property=FragmentPath",
+    "--value",
+    "kirika.service",
+];
+
 fn verify_unit(path: &Path) -> Result<()> {
-    let out = Command::new("systemctl")
-        .args([
-            "--user",
-            "show",
-            "--property=FragmentPath",
-            "--value",
-            "kirika.service",
-        ])
-        .output()?;
+    let out = Command::new("systemctl").args(SHOW_UNIT).output()?;
+    check_unit(path, out)
+}
+
+pub(super) fn check_unit(path: &Path, out: std::process::Output) -> Result<()> {
     ensure!(
         out.status.success() && Path::new(String::from_utf8(out.stdout)?.trim()) == path,
         "cannot verify loaded kirika.service, refusing to manage another service"

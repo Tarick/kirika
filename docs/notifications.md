@@ -43,7 +43,7 @@ kirika unmute
 
 ## Release worker memory between notifications
 
-Start a live server with `kirika serve --idle-unload 15m` to stop the inference worker after 15 minutes without work. The server reports `"model":"idle"`, remains available for new requests, and reloads the model on demand. Run `kirika warmup` to reload it and wait for readiness. Without `--idle-unload`, the model stays resident.
+[On-demand MCP startup](agents.md#on-demand-startup) uses a 15-minute idle timeout by default. For the same behavior in a foreground server, run `kirika serve --idle-unload 15m` to stop the inference worker after 15 minutes without work. The server reports `"model":"idle"`, remains available for new requests, and reloads the model on demand. Run `kirika warmup` to reload it and wait for readiness. Foreground and login services keep the model resident unless you set `--idle-unload`.
 
 ## Voices and delivery
 
