@@ -47,6 +47,7 @@ pub fn load_or_create(dir: &Path) -> Result<String> {
         writeln!(tmp, "{}", URL_SAFE_NO_PAD.encode(secret))?;
         tmp.persist_noclobber(&path)
             .context("create private Kirika token")?;
+        crate::setup::written(&path, crate::setup::Kind::Personal, true);
         eprintln!("Created credential at {}", path.display());
     }
     read_file(&path)

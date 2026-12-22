@@ -1,0 +1,61 @@
+name: Linux releases
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            asset: kirika-linux-x86_64
+            features: ''
+          - runner: ubuntu-24.04
+            asset: kirika-client-linux-x86_64
+            features: --no-default-features
+          - runner: ubuntu-24.04-arm
+            asset: kirika-client-linux-aarch64
+            features: --no-default-features
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo +1.100.0 test --locked ${{ matrix.features }}
+      - run: cargo +1.100.0 build --locked --release ${{ matrix.features }}
+      - name: Stage binary
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$(target/release/kirika --version)" = "kirika ${GITHUB_REF_NAME#v}"
+          fi
+          install -Dm755 target/release/kirika "dist/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum kirika* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes kirika* SHA256SUMS
+

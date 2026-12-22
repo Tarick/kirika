@@ -1,0 +1,453 @@
+//! Receipts are scoped to a resolved layout. Never turn an arbitrary path in a
+//! configuration file into a deletion request.
+use super::*;
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, openat2, unlinkat};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::ErrorKind,
+    os::unix::fs::MetadataExt,
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Binary,
+    Marker,
+    Partial,
+    Worker,
+    Import,
+    Model,
+    Cache,
+    Lock,
+    Personal,
+    Voice,
+    Log,
+    Shortcut,
+    Service,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub digest: String,
+    dev: u64,
+    ino: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub installation_id: String,
+    pub version: String,
+    pub paths: Paths,
+    pub models_dir: PathBuf,
+    pub model: Option<PathBuf>,
+    pub client: bool,
+    pub headless: bool,
+    pub portable: bool,
+    pub with_import: bool,
+    pub files: BTreeMap<PathBuf, Entry>,
+    pub directories: BTreeSet<PathBuf>,
+    pub integrations: BTreeSet<String>,
+    checksum: String,
+}
+
+pub fn digest(mut reader: impl io::Read) -> Result<String> {
+    let mut h = Sha256::new();
+    io::copy(&mut reader, &mut h)?;
+    Ok(format!("{:x}", h.finalize()))
+}
+
+pub fn hash(path: &Path) -> Result<String> {
+    let f = File::from(openat2(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?);
+    ensure!(
+        f.metadata()?.is_file(),
+        "expected regular file at {}",
+        path.display()
+    );
+    digest(f)
+}
+
+fn directory(path: &Path) -> io::Result<File> {
+    Ok(File::from(openat2(
+        CWD,
+        path,
+        OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::RDONLY,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?))
+}
+
+pub fn absent(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Pin the parent before inspecting the leaf. Never follow an intermediate
+// symlink, including when removing an installer-created shortcut.
+fn pinned(path: &Path) -> Result<File> {
+    directory(path.parent().context("missing parent")?)
+        .with_context(|| format!("unsafe or inaccessible parent of {}", path.display()))
+}
+
+impl Entry {
+    #[cfg(feature = "server")]
+    pub fn same_file(&self, meta: &fs::Metadata) -> bool {
+        self.dev == meta.dev() && self.ino == meta.ino()
+    }
+    pub fn read(path: &Path, kind: Kind) -> Result<Self> {
+        let parent = pinned(path)?;
+        Self::at(&parent, path, kind)
+    }
+
+    fn at(parent: &File, path: &Path, kind: Kind) -> Result<Self> {
+        let name = path.file_name().context("missing filename")?;
+        let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let digest = if rustix::fs::FileType::from_raw_mode(stat.st_mode).is_symlink() {
+            ensure!(
+                matches!(kind, Kind::Worker | Kind::Import | Kind::Shortcut),
+                "unexpected symlink"
+            );
+            let target = rustix::fs::readlinkat(parent, name, Vec::new())?;
+            format!("link:{}", target.to_str()?)
+        } else {
+            ensure!(
+                rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() && stat.st_nlink == 1,
+                "not a private regular file"
+            );
+            let f = File::from(rustix::fs::openat(
+                parent,
+                name,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )?);
+            ensure!(
+                f.metadata()?.ino() == stat.st_ino,
+                "file changed during verification"
+            );
+            digest(f)?
+        };
+        Ok(Self {
+            kind,
+            digest,
+            dev: stat.st_dev,
+            ino: stat.st_ino,
+        })
+    }
+
+    pub fn check(&self, path: &Path) -> Result<()> {
+        ensure!(
+            &Self::read(path, self.kind)? == self,
+            "changed file {}",
+            path.display()
+        );
+        Ok(())
+    }
+
+    pub fn remove(&self, path: &Path) -> Result<()> {
+        let parent = pinned(path)?;
+        ensure!(
+            &Self::at(&parent, path, self.kind)? == self,
+            "changed file {}",
+            path.display()
+        );
+        unlinkat(&parent, path.file_name().unwrap(), AtFlags::empty())?;
+        Ok(())
+    }
+}
+
+pub fn unit() -> Result<PathBuf> {
+    Ok(paths::standard("XDG_CONFIG_HOME", ".config")?.join("systemd/user/kirika.service"))
+}
+
+impl Manifest {
+    pub fn checksum_matches(&self, other: &Self) -> bool {
+        self.checksum == other.checksum
+    }
+    pub fn fresh(paths: Paths) -> Result<Self> {
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id)?;
+        Ok(Self {
+            schema_version: 1,
+            installation_id: format!("{:032x}", u128::from_le_bytes(id)),
+            version: env!("CARGO_PKG_VERSION").into(),
+            models_dir: paths.data.join("models"),
+            paths,
+            model: None,
+            client: false,
+            headless: false,
+            portable: false,
+            with_import: false,
+            files: BTreeMap::new(),
+            directories: BTreeSet::new(),
+            integrations: BTreeSet::new(),
+            checksum: String::new(),
+        })
+    }
+
+    pub fn load(paths: &Paths) -> Result<Self> {
+        let path = paths.manifest();
+        let file = File::from(
+            openat2(
+                CWD,
+                &path,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .with_context(|| format!("cannot open installation record at {}", path.display()))?,
+        );
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.mode() & 0o077 == 0
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.len() < 16_777_216,
+            "unsafe installation record"
+        );
+        let mut m: Self = serde_json::from_reader(file).context("invalid installation record")?;
+        let checksum = std::mem::take(&mut m.checksum);
+        ensure!(
+            m.schema_version == 1
+                && &m.paths == paths
+                && checksum == digest(&serde_json::to_vec(&m)?[..])?,
+            "damaged installation record or different storage layout, refusing changes"
+        );
+        m.checksum = checksum;
+        ensure!(
+            m.integrations
+                .iter()
+                .all(|name| matches!(name.as_str(), "codex" | "claude"))
+                && (!m.portable || m.integrations.is_empty())
+                && m.installation_id.len() == 32
+                && m.installation_id.bytes().all(|b| b.is_ascii_hexdigit())
+                && paths::absolute(&m.models_dir)? == m.models_dir,
+            "invalid installation metadata"
+        );
+        for (path, entry) in &m.files {
+            ensure!(
+                m.allowed(path, entry.kind)?,
+                "invalid managed path {}",
+                path.display()
+            );
+        }
+        Ok(m)
+    }
+
+    pub fn lock(paths: &Paths) -> Result<File> {
+        let dir = directory(&paths.state)?;
+        let meta = dir.metadata()?;
+        ensure!(
+            meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0,
+            "state directory must be user-owned and not writable by others"
+        );
+        dir.try_lock()
+            .context("another installation operation is in progress")?;
+        Ok(dir)
+    }
+
+    fn allowed(&self, path: &Path, kind: Kind) -> Result<bool> {
+        if paths::absolute(path)? != path {
+            return Ok(false);
+        }
+        let p = &self.paths;
+        Ok(match kind {
+            Kind::Partial => {
+                path == self
+                    .models_dir
+                    .join(format!(".kirika-{}.part", self.installation_id))
+                    || ["cuda", "cudart", "nccl", "vulkan"].iter().any(|key| {
+                        path == p
+                            .cache
+                            .join("downloads")
+                            .join(format!("{}-{key}.part", self.installation_id))
+                    })
+            }
+            Kind::Binary => path == p.executable,
+            Kind::Marker => p.home.is_some() && path == p.data.join("bin/.kirika-home"),
+            Kind::Shortcut => !self.portable && p.home.is_some() && path == paths::shortcut()?,
+            Kind::Service => !self.portable && path == unit()?,
+            Kind::Worker => path.starts_with(p.data.join("engines")),
+            Kind::Import => path.starts_with(p.data.join("import")),
+            Kind::Model => path == self.models_dir.join(MODEL),
+            Kind::Cache => {
+                path.starts_with(p.cache.join("errors"))
+                    && path.extension().is_some_and(|v| v == "wav")
+            }
+            Kind::Log => ["errors.log", "errors.log.1"]
+                .iter()
+                .any(|v| path == p.logs.join(v)),
+            Kind::Lock => path == p.config.join("worker.lock"),
+            Kind::Personal => ["token", "client.json", "config.toml"]
+                .iter()
+                .any(|v| path == p.config.join(v)),
+            Kind::Voice => {
+                path.starts_with(p.data.join("voices"))
+                    && path.file_name().is_some_and(|n| {
+                        matches!(
+                            n.to_str(),
+                            Some("reference.wav" | "reference.txt" | "metadata.json")
+                        )
+                    })
+            }
+        })
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        self.checksum.clear();
+        self.checksum = digest(&serde_json::to_vec(&self)?[..])?;
+        let mut f = tempfile::NamedTempFile::new_in(&self.paths.state)?;
+        serde_json::to_writer_pretty(&mut f, &self)?;
+        f.as_file().sync_all()?;
+        f.persist(self.paths.manifest())?;
+        Ok(())
+    }
+
+    pub fn mkdir(&mut self, dir: &Path) -> Result<()> {
+        let mut missing = Vec::new();
+        for p in dir.ancestors() {
+            if !absent(p)? {
+                directory(p).with_context(|| {
+                    format!("expected directory without symlinks at {}", p.display())
+                })?;
+                break;
+            }
+            missing.push(p);
+        }
+        for p in missing.into_iter().rev() {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(p)?;
+            if self.within(p) {
+                self.directories.insert(p.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn within(&self, path: &Path) -> bool {
+        let p = &self.paths;
+        [
+            &p.state,
+            &p.cache,
+            &p.config,
+            &p.logs,
+            &p.data,
+            &self.models_dir,
+        ]
+        .iter()
+        .any(|root| path.starts_with(root))
+    }
+
+    pub fn marker(&mut self) -> Result<()> {
+        if self.paths.home.is_none() {
+            return Ok(());
+        }
+        let marker = self.paths.data.join("bin/.kirika-home");
+        if !absent(&marker)? {
+            return self.may_replace(&marker, Kind::Marker);
+        }
+        let mut file = File::create_new(&marker)?;
+        writeln!(file, "{}", self.installation_id)?;
+        self.record(&marker, Kind::Marker)
+    }
+
+    pub fn shared_model(&self) -> bool {
+        self.models_dir != self.paths.data.join("models")
+            && !self.directories.contains(&self.models_dir)
+    }
+
+    pub fn record(&mut self, path: &Path, kind: Kind) -> Result<()> {
+        ensure!(
+            self.allowed(path, kind)?,
+            "unmanaged location {}",
+            path.display()
+        );
+        self.files.insert(path.into(), Entry::read(path, kind)?);
+        Ok(())
+    }
+
+    pub fn tree(&mut self, dir: &Path, kind: Kind) -> Result<()> {
+        self.directories.insert(dir.into());
+        for child in fs::read_dir(dir)? {
+            let child = child?;
+            if child.file_type()?.is_dir() {
+                self.tree(&child.path(), kind)?;
+            } else {
+                self.record(&child.path(), kind)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn may_replace(&self, path: &Path, kind: Kind) -> Result<()> {
+        if !absent(path)? {
+            let entry = self
+                .files
+                .get(path)
+                .filter(|e| e.kind == kind)
+                .with_context(|| format!("refusing to replace untracked {}", path.display()))?;
+            entry.check(path)?;
+        }
+        Ok(())
+    }
+
+    pub fn cleanup(&mut self) -> Result<()> {
+        if !self.files.is_empty() || !self.integrations.is_empty() {
+            return self.save();
+        }
+        let path = self.paths.manifest();
+        unlinkat(pinned(&path)?, "installation.json", AtFlags::empty())?;
+        for dir in self.directories.iter().rev() {
+            if self.within(dir)
+                && paths::absolute(dir).as_ref().is_ok_and(|p| p == dir)
+                && let (Ok(fd), Some(name)) = (pinned(dir), dir.file_name())
+            {
+                // Only rmdir. A directory containing any other data always survives.
+                let _ = unlinkat(fd, name, AtFlags::REMOVEDIR);
+            }
+        }
+        Ok(())
+    }
+}
+
+// Called only after a successful write by Kirika. Never adopt pre-existing
+// user files just because they were present in a directory during setup.
+pub fn written(path: &Path, kind: Kind, new: bool) {
+    let track = || -> Result<()> {
+        let state = paths::xdg("XDG_STATE_HOME", ".local/state")?;
+        if !state.join("installation.json").is_file() {
+            return Ok(());
+        }
+        let paths = Paths::current()?;
+        let _lock = Manifest::lock(&paths)?;
+        let mut m = Manifest::load(&paths)?;
+        if !new && !m.files.contains_key(path) {
+            return Ok(());
+        }
+        if kind == Kind::Voice {
+            m.tree(path, kind)?
+        } else {
+            m.record(path, kind)?
+        }
+        m.save()
+    };
+    if let Err(e) = track() {
+        eprintln!(
+            "Warning: could not update installation record for {}: {e:#}",
+            path.display()
+        );
+    }
+}

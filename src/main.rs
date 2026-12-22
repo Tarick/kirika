@@ -4,8 +4,10 @@ mod delivery;
 mod doctor;
 mod export;
 mod mcp;
+mod paths;
 mod process;
 mod protocol;
+mod setup;
 mod speech;
 mod token;
 
@@ -37,10 +39,11 @@ mod voices;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use client::{Client, RequestKind};
+use paths::xdg;
 use protocol::Playback;
 use speech::Speech;
 use std::{
-    env, fs,
+    fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
@@ -66,8 +69,11 @@ const SCRIPT: &str = "Good morning. The build has finished and all the tests hav
     command(about = "Kirika notification client and MCP adapter")
 )]
 struct Cli {
+    /// Use a private application directory instead of XDG (also KIRIKA_HOME).
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
     #[cfg(feature = "server")]
-    /// Override the saved mode. Only init persists changes. Defaults to auto on first setup.
+    /// Override the saved mode. Setup and init persist changes. Defaults to auto on first setup.
     #[arg(long, global = true, value_enum)]
     backend: Option<Mode>,
     #[cfg(feature = "server")]
@@ -92,6 +98,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Install this binary, configure storage and prepare optional components.
+    Setup(setup::Options),
+    /// Print the resolved installation and storage locations.
+    Paths {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Preview or remove files owned by this installation.
+    Uninstall(setup::Removal),
+    /// Check managed files and restore missing components.
+    Repair,
+    /// Install a new release from GitHub.
+    Update,
     #[cfg(feature = "server")]
     /// Configure local Higgs v3 and generate a reusable synthetic test voice.
     Init(Init),
@@ -211,15 +230,6 @@ fn private_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create {}", path.display()))
 }
 
-fn xdg(key: &str, fallback: &str) -> Result<PathBuf> {
-    let root = env::var_os(key)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(fallback)))
-        .context("set HOME or the appropriate XDG directory")?;
-    Ok(root.join("kirika"))
-}
-
 #[cfg(feature = "server")]
 impl Config {
     fn load(path: &Path, cli: &Cli) -> Result<Self> {
@@ -247,6 +257,13 @@ impl Config {
             }
             Err(e) => return Err(e).context("open Kirika config, run kirika init first"),
         };
+        if let Some(path) = std::env::var_os("KIRIKA_MODEL") {
+            cfg.model = std::path::absolute(path)?;
+        } else if let Some(dir) = std::env::var_os("KIRIKA_MODELS_DIR")
+            && let Some(file) = cfg.model.file_name()
+        {
+            cfg.model = paths::absolute(Path::new(&dir))?.join(file);
+        }
         if let Some(mode) = cli.backend {
             cfg.backend = mode;
         }
@@ -307,6 +324,7 @@ impl Config {
         audio::validate_reference(&staging.path().join("reference.wav"))?;
         fs::write(staging.path().join("reference.txt"), format!("{SCRIPT}\n"))?;
         fs::rename(staging.path(), dir)?;
+        setup::written(dir, setup::Kind::Voice, true);
         eprintln!(
             "Created {:.2}s test voice in {}",
             clip.seconds(),
@@ -360,6 +378,11 @@ async fn run(cli: Cli) -> Result<()> {
         )
     };
     match cli.command {
+        Action::Setup(_) => setup::run(cli).await,
+        Action::Paths { json } => setup::show(json),
+        Action::Uninstall(opts) => setup::remove(opts),
+        Action::Repair => setup::repair().await,
+        Action::Update => setup::update(),
         Action::Config { reset } => {
             ensure!(
                 cli.port.is_none(),
@@ -422,12 +445,16 @@ async fn run_local(mut cli: Cli) -> Result<()> {
     }
     let dir = xdg("XDG_CONFIG_HOME", ".config")?;
     private_dir(&dir)?;
+    let new_lock = dir.join("worker.lock").symlink_metadata().is_err();
     let lock = fs::File::options()
         .create(true)
         .append(true)
         .open(dir.join("worker.lock"))?;
     lock.try_lock()
         .context("another Kirika command holds the worker lock")?;
+    if new_lock {
+        setup::written(&dir.join("worker.lock"), setup::Kind::Lock, true);
+    }
     if let Action::ImportVoice(opts) = cli.command {
         ensure!(
             cli.backend.is_none() && cli.device.is_none(),
@@ -469,7 +496,9 @@ async fn run_local(mut cli: Cli) -> Result<()> {
             token::load_or_create(&dir)?;
             let tmp = tempfile::NamedTempFile::new_in(&dir)?;
             fs::write(tmp.path(), toml::to_string_pretty(&cfg)?)?;
+            let new = config.symlink_metadata().is_err();
             tmp.persist(&config)?;
+            setup::written(&config, setup::Kind::Personal, new);
             eprintln!("Saved {}", config.display());
             Ok(())
         }
@@ -529,7 +558,9 @@ async fn run_local(mut cli: Cli) -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    setup::wizard(&mut cli)?;
+    paths::select(cli.home.clone())?;
     // Leave SIGINT and SIGTERM at their defaults for the stdio adapter.
     // Tokio shutdown would wait for an uncancellable terminal read to finish.
     if matches!(cli.command, Action::Mcp) {

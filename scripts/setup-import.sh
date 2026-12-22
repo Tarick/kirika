@@ -3,7 +3,8 @@
 set -euo pipefail
 umask 077
 
-dest=${1:-"${XDG_DATA_HOME:-$HOME/.local/share}/kirika/import"}
+root=${KIRIKA_HOME:-"${XDG_DATA_HOME:-$HOME/.local/share}/kirika"}
+dest=${1:-"$root/import"}
 for command in ffmpeg curl tar sha256sum; do
     command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 1; }
 done

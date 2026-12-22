@@ -309,7 +309,8 @@ pub async fn run(opts: Options) -> Result<()> {
     )?;
     report["voice"] = opts.name.into();
     report["variants"] = serde_json::to_value(variants)?;
-    fs::rename(dir, dest).context("install voice")?;
+    fs::rename(dir, &dest).context("install voice")?;
+    crate::setup::written(&dest, crate::setup::Kind::Voice, true);
     println!("{report}");
     Ok(())
 }

@@ -154,8 +154,10 @@ pub fn configure(
     private_dir(&dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
     writeln!(tmp, "{}", serde_json::to_string_pretty(&settings)?)?;
+    let new = path.symlink_metadata().is_err();
     tmp.persist(&path)
         .with_context(|| format!("save {}", path.display()))?;
+    crate::setup::written(&path, crate::setup::Kind::Personal, new);
     eprintln!("Saved {}", path.display());
     Ok(())
 }

@@ -56,7 +56,12 @@ async fn speech(Json(request): Json<Value>) -> Response {
     }
 
     // 200 ms of non-silent mono PCM16, long enough to exercise prebuffering.
-    let pcm: Vec<u8> = (0..4800)
+    let frames = if input.starts_with("Good morning.") {
+        24_000
+    } else {
+        4800
+    };
+    let pcm: Vec<u8> = (0..frames)
         .flat_map(|i| {
             let phase = std::f32::consts::TAU * 440. * i as f32 / 24_000.;
             ((4500. * phase.sin()) as i16).to_le_bytes()

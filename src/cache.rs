@@ -108,7 +108,10 @@ fn store(dir: &Path, name: &str, pcm: Vec<u8>) -> Result<Vec<u8>> {
     clip.save(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let verified = load(&path)?;
-    fs::rename(path, dir.join(name))?;
+    let dest = dir.join(name);
+    let new = dest.symlink_metadata().is_err();
+    fs::rename(path, &dest)?;
+    crate::setup::written(&dest, crate::setup::Kind::Cache, new);
     Ok(verified)
 }
 

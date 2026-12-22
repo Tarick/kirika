@@ -10,7 +10,6 @@ use crate::{
     queue::{Failure, Phase, Progress, Readiness},
     speech::Speech,
     voices::Library,
-    xdg,
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -39,7 +38,7 @@ impl Live {
     pub async fn new(cfg: Config, isolated: Option<PathBuf>, headless: bool) -> Result<Self> {
         let voices = Library::discover(&cfg.voice_dir)?;
         let runtime = Runtime::resolve(&cfg).await?;
-        let log_dir = xdg("XDG_STATE_HOME", ".local/state")?;
+        let log_dir = crate::paths::logs()?;
         private_dir(&log_dir)?;
         if let Some(dir) = &isolated {
             fs::DirBuilder::new()
@@ -191,12 +190,15 @@ impl Live {
             if path.metadata().is_ok_and(|m| m.len() >= 1024 * 1024) {
                 fs::rename(&path, self.log_dir.join("errors.log.1"))?;
             }
+            let new = path.symlink_metadata().is_err();
             let mut file = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .mode(0o600)
-                .open(path)?;
-            writeln!(file, "{line}")
+                .open(&path)?;
+            writeln!(file, "{line}")?;
+            crate::setup::written(&path, crate::setup::Kind::Log, new);
+            Ok(())
         };
         if append().is_err() {
             eprintln!("Failed to write private error log");

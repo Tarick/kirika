@@ -462,3 +462,50 @@ async fn audio_recovery_restores_readiness_while_file_jobs_are_busy() -> Result<
     stop(server).await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "binds a Unix domain socket"]
+async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let model = root.join("model.gguf");
+    fs::write(&model, b"GGUF synthetic test file with no weights")?;
+    let home = root.join("app");
+    let command = || {
+        let mut c = configured(root);
+        c.env("HOME", root).arg("--home").arg(&home);
+        c
+    };
+    let out = command()
+        .args(["setup", "--yes", "--portable", "--headless", "--engine"])
+        .arg(root.join("audiocpp_server"))
+        .arg("--model")
+        .arg(&model)
+        .output()
+        .await?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let voice = home.join("voices/test/reference.wav");
+    ensure!(voice.is_file() && home.join("config/token").is_file());
+    let out = command()
+        .args(["uninstall", "--purge", "--yes"])
+        .output()
+        .await?;
+    ensure!(!out.status.success() && voice.is_file() && home.join("bin/kirika").exists());
+    let out = command()
+        .args(["uninstall", "--purge", "--yes", "--confirm-voices"])
+        .output()
+        .await?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    ensure!(!voice.exists() && !home.join("config/token").exists());
+    ensure!(root.join("audiocpp_server").is_file() && model.is_file());
+    Ok(())
+}

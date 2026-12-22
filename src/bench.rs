@@ -253,13 +253,17 @@ fn telemetry<T>(result: Result<T>) -> Option<T> {
 pub async fn run(cfg: &Config, runtime: &Runtime, opts: Options) -> Result<()> {
     let voices = crate::voices::Library::single(&cfg.voice_dir)?;
     let dir = opts.out.unwrap_or_else(|| {
-        PathBuf::from("runs").join(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                .to_string(),
-        )
+        crate::paths::home()
+            .cloned()
+            .unwrap_or_default()
+            .join("runs")
+            .join(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    .to_string(),
+            )
     });
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;

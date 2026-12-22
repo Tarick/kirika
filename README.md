@@ -10,7 +10,102 @@ Scripts / curl / kirika speak --http ───┴─ HTTP ─→ kirika serve �
                                                      one queue     one GPU worker
 ```
 
-[Try it silently](#try-it-without-a-gpu) · [Build the laptop client](#build-the-client-only-binary) · [Install for speech](#reproduce-the-installation) · [Run the server](#run-the-http-service) · [HTTP API](#send-http-json-directly) · [Connect agents](#connect-codex-and-claude-code) · [Start at login](#optional-systemd-startup)
+[Try it silently](#try-it-without-a-gpu) · [Build the laptop client](#build-the-client-only-binary) · [Install on Linux](#install-on-linux) · [Run the server](#run-the-http-service) · [HTTP API](#send-http-json-directly) · [Connect agents](#connect-codex-and-claude-code) · [Start at login](#optional-systemd-startup)
+
+## Install on Linux
+
+Run setup as the user who will run Kirika. Choose **Desktop** for local speech, **Headless** for a GPU server without speakers, or **Client** to connect to another machine. A client needs no GPU, workers or model weights.
+
+From a checkout, run the wizard with Rust and a C compiler installed.
+
+```sh
+cargo run --release --locked -- setup
+```
+
+### Install a GitHub release
+
+Once the first Linux release is published on [GitHub Releases](https://github.com/Tarick/kirika/releases), the following command downloads a prebuilt binary and launches the same wizard. It needs Bash, curl, awk and GNU coreutils. You can [inspect the installer](install.sh) first. It compares the binary with the SHA-256 checksum in the same release.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tarick/kirika/main/install.sh | bash
+```
+
+For the smaller client build, use the following command.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tarick/kirika/main/install.sh | bash -s -- --client
+```
+
+The release workflow targets Linux x86-64 for desktop and client builds, plus ARM64 for the client. It builds on Ubuntu 24.04. Use a compatible glibc system with Linux 5.6 or newer for installation management. Set `KIRIKA_VERSION` on the Bash side of the pipe to select a release tag. For a manual download, verify the asset against `SHA256SUMS`, make it executable and run it with `setup` from outside the destination directory.
+
+### First run
+
+- **Desktop** needs a [supported GPU](#choose-the-gpu) and drivers, curl, GNU tar, gzip, PipeWire utilities and WirePlumber. The CUDA installer also uses `dpkg-deb` to extract NVIDIA libraries locally. Automatic worker downloads target Linux x86-64. Use `--engine /path/to/audiocpp_server` for an existing worker.
+- **Headless** skips desktop audio checks. Choose [client playback](#choose-where-to-listen). The service listens on loopback until you explicitly [configure network access](#listen-on-all-ipv4-interfaces).
+- **Client** needs the [server address and a private token file](#configure-the-laptop). Install `pw-play` to play on the client.
+
+Setup checks GPU availability before fetching the 5.1 GB Q8 model. Allow additional space for workers, temporary archives and optional voice analysis tools. Review [Boson’s model license](https://huggingface.co/bosonai/higgs-tts-3-4b/blob/main/LICENSE) before downloading. Rerun the same setup command to resume an interrupted model or worker download.
+
+The default executable is `~/.local/bin/kirika`. Add `~/.local/bin` to your `PATH` if necessary. The examples below use `kirika` for the installed binary. In the source examples further down, substitute it for `./target/release/kirika`.
+
+If you skipped automatic startup, run `kirika serve` on the desktop or `kirika serve --headless` on a headless machine. From another terminal on a desktop, try
+
+```sh
+kirika status
+kirika speak --http "Installation completed."
+```
+
+### Storage and unattended setup
+
+Pass setup options to the release installer after `bash -s --`, or to the executable as shown below. These examples are separate installation choices.
+
+```sh
+kirika setup --models-dir /mnt/data/AI/models
+kirika setup --model /mnt/data/AI/models/higgs-audio-v3-tts-4b-q8_0.gguf
+kirika setup --home /mnt/data/kirika-app --models-dir /mnt/data/AI/models
+kirika setup --home /mnt/data/kirika-app --portable
+kirika setup --client --server desktop:8765 --token-file "$HOME/desktop.token" --yes
+kirika setup --headless --backend vulkan --yes
+```
+
+Use `--yes` to accept setup defaults and required downloads without prompts. Opt in to `--with-import` for [recording analysis](#import-recordings), `--systemd` for startup at login, and `--codex` or `--claude` for MCP registration. The installer leaves existing unrelated executables, shortcuts and registrations in place. Install missing system packages separately.
+
+| Choice | Storage behavior |
+| --- | --- |
+| Default | Uses [XDG directories](#voice-persistence-and-recovery). Workers and models live under `~/.local/share/kirika/`. |
+| `--models-dir DIR` | Store GGUF weights separately. A pre-existing custom directory is treated as shared. |
+| `--model FILE` | Read an existing GGUF in place. Kirika leaves the original file alone. |
+| `--home DIR` | Keep the executable, configuration, voices, engines, import tools, models, logs, cache and state under one private directory. Use a dedicated location outside the checkout. |
+| `--portable --home DIR` | Also skip the command shortcut, systemd and MCP registrations. Run `DIR/bin/kirika` directly. Temporary worker sockets still use the OS runtime directory. |
+
+The installed executable discovers its custom home when invoked through a shortcut or agent. Explicit flags take priority over `KIRIKA_HOME`, `KIRIKA_MODEL` and `KIRIKA_MODELS_DIR`, followed by saved settings and defaults. Use absolute paths in environment variables. Run `kirika paths` or `kirika paths --json` to check the effective locations. Use real directories without symlink components for managed paths.
+
+### Maintenance and removal
+
+```sh
+kirika repair
+kirika update
+kirika setup --move-models /mnt/new-disk/models
+kirika setup --move-home /mnt/new-disk/kirika-app
+```
+
+Repair verifies the installation and restores missing downloadable components. Update uses the release installer, so it requires a published release. Stop any manually started server before maintenance. Migration copies and verifies managed files before removing originals. Choose a new directory for a home move. Shared or external models stay in place. Keep backups of personal recordings and independently maintained configuration. After moving, run the new executable and update any shell overrides or manually configured launchers.
+
+Preview the exact file list first. Use one of the removal commands that follows.
+
+```sh
+kirika uninstall --dry-run
+kirika uninstall
+kirika uninstall --remove-models
+kirika uninstall --purge
+```
+
+- **Default removal** removes the installed executable, workers, import tools, managed cache, partial downloads and installer-created integrations. It keeps weights, settings, credentials, logs and voices for reinstall.
+- **`--remove-models`** also removes weights downloaded into private storage.
+- **`--purge`** additionally removes tracked personal files. Voice references require a second confirmation. For unattended purge with voices use `--purge --yes --confirm-voices`. Add `--dry-run` to preview any mode.
+
+Kirika uses a private `installation.json` in its state directory to track ownership. It leaves unrelated files, shared models, original recordings, system packages and changed files in place. Missing or invalid records block automatic removal. Keep the record if you plan to reinstall or remove retained files later. After default removal, use a fresh binary with the same `--home` or XDG settings to run another removal command.
+
 
 ## Try it without a GPU
 
@@ -39,7 +134,7 @@ Check the job with `./target/release/kirika status 3e3a2b2d31f1ccd8-1`, replacin
 
 ## Run the HTTP service
 
-Complete [installation and voice initialization](#reproduce-the-installation) once. Start the server as the desktop user who owns the PipeWire session. For a GPU server without an audio device, use [`serve --headless`](#choose-where-to-listen).
+Complete [setup](#install-on-linux) or [manual installation](#reproduce-the-installation) once. Start the server as the desktop user who owns the PipeWire session. For a GPU server without an audio device, use [`serve --headless`](#choose-where-to-listen).
 
 ```sh
 ./target/release/kirika serve
@@ -439,7 +534,7 @@ New installations default to `--backend auto`. Kirika probes the workers before 
 
 Use `--device` with a unique description substring, worker device name or PCI address. Prefer a PCI address such as `0000:01:00.0` to identify the same card across workers with different indexes. Multiple matching devices cause an error. Use `--device auto` to clear a selector.
 
-Only `init` saves settings. GPU options on `serve`, standalone `speak` or `bench` apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed. To register both workers and enable automatic selection on an existing installation, run
+`setup` and `init` save GPU settings. GPU options on `serve`, standalone `speak` or `bench` apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed. To register both workers and enable automatic selection on an existing installation, run
 
 ```sh
 ./target/release/kirika init --backend auto \

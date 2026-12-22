@@ -385,7 +385,7 @@ async fn desktop(cli: &Cli, headless: bool, report: &mut Report) {
 }
 
 #[cfg(feature = "server")]
-fn model_file(path: &std::path::Path) -> Result<String> {
+pub(crate) fn model_file(path: &std::path::Path) -> Result<String> {
     use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt};
     let check = || -> Result<()> {
         let mut file = OpenOptions::new()
