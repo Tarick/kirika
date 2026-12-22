@@ -1,0 +1,5 @@
+# Keep the release local until the maintainer pushes the branch and tag together.
+push = false
+pre-release-commit-message = "Release v{{version}}"
+tag-name = "v{{version}}"
+tag-message = ""

@@ -14,6 +14,35 @@ cargo test --locked
 
 The default Rust tests cover speech segmentation, ranking, transcription decoding and file discovery without downloading models.
 
+## Release a new version
+
+Install [cargo-release](https://github.com/crate-ci/cargo-release) once. Kirika uses Git’s SHA-256 object format, which requires [experimental support in git2](https://github.com/rust-lang/git2-rs/blob/main/Cargo.toml). Enable its HTTPS feature as well for thread-safe hashing.
+
+```sh
+cargo install cargo-release --version 1.1.7 --locked --features git2/unstable-sha256,git2/https
+```
+
+Start on a clean branch. Preview the bump, then execute it. Use `minor` or `major` in place of `patch` for a larger release.
+
+```sh
+git fetch --tags origin
+cargo release patch
+cargo release patch --execute
+git show HEAD
+```
+
+For example, from `0.1.1`, a patch release updates `Cargo.toml` and `Cargo.lock` to `0.1.2`, commits both files and tags that commit `v0.1.2`. [The release configuration](../release.toml) keeps the commit and tag local.
+
+`cargo-release` 1.1.7 checks the crates.io index and may print `Publishing kirika`. Kirika disables uploads with `publish = false` in `Cargo.toml`. Run `cargo release config` to verify both `publish = false` and `push = false`.
+
+After review, push the branch and the release tag on the current commit together.
+
+```sh
+git push --atomic origin HEAD "refs/tags/$(git describe --tags --exact-match --match 'v*')"
+```
+
+Pushing the tag starts the Linux release workflow, which checks the package version before testing and the binary version before publishing.
+
 ## Optional integration tests
 
 ### Simulator and mock worker

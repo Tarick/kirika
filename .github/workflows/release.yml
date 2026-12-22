@@ -27,12 +27,26 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo +1.100.0 metadata --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "kirika") | .version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error file=Cargo.toml::Tag $GITHUB_REF_NAME does not match package version $version. Use cargo release to bump and tag together."
+            exit 1
+          fi
       - run: cargo +1.100.0 test --locked ${{ matrix.features }}
       - run: cargo +1.100.0 build --locked --release ${{ matrix.features }}
       - name: Stage binary
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            test "$(target/release/kirika --version)" = "kirika ${GITHUB_REF_NAME#v}"
+            expected="kirika ${GITHUB_REF_NAME#v}"
+            actual=$(target/release/kirika --version)
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME requires '$expected' but the binary reports '$actual'. Check Cargo.toml and Cargo.lock."
+              exit 1
+            fi
           fi
           install -Dm755 target/release/kirika "dist/${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
