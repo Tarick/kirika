@@ -1,0 +1,228 @@
+# Installation and maintenance
+
+Run setup as the user who will run Kirika. Pick the role that matches where you want to generate and hear speech.
+
+- **Desktop** needs a [CPU or supported GPU](#choose-a-model-and-hardware), curl, GNU tar, gzip, PipeWire utilities and WirePlumber. The CUDA installer also uses `dpkg-deb` to extract NVIDIA libraries locally. Automatic worker downloads target Linux x86-64. Use `--engine /path/to/audiocpp_server` for an existing worker.
+- **Headless** skips desktop audio checks. Choose [client playback](remote.md#choose-where-to-listen). The service listens on loopback until you explicitly [configure network access](remote.md#listen-on-all-ipv4-interfaces).
+- **Client** needs the [server address and a private token file](remote.md#configure-the-laptop). Install `pw-play` to play on the client.
+
+## Install from source
+
+From a checkout, run the wizard with Rust and a C compiler installed.
+
+```sh
+cargo run --release --locked -- setup
+```
+
+The Linux release build uses Rust 1.100.0. For a pinned worker and model or a setup without the wizard, see [manual installation](manual-install.md).
+
+## Install a GitHub release
+
+Check [GitHub Releases](https://github.com/Tarick/kirika/releases) for a compatible Linux build. If one is available, the installer downloads it and launches the same wizard. It needs Bash, curl, awk and GNU coreutils. You can [inspect the installer](../install.sh) first. It compares the binary with the SHA-256 checksum in the same release.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tarick/kirika/main/install.sh | bash
+```
+
+For the smaller client build, use the following command.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Tarick/kirika/main/install.sh | bash -s -- --client
+```
+
+The release workflow targets Linux x86-64 for desktop and client builds, plus ARM64 for the client. It builds on Ubuntu 24.04. Use a compatible glibc system with Linux 5.6 or newer for installation management. Set `KIRIKA_VERSION` on the Bash side of the pipe to select a release tag. For a manual download, verify the asset against `SHA256SUMS`, make it executable and run it with `setup` from outside the destination directory.
+
+## First run
+
+Setup [recommends a model and hardware](#choose-a-model-and-hardware) and checks the worker before downloading weights. Allow additional space for workers, temporary archives and optional voice analysis tools. Review the [Kokoro model card](https://huggingface.co/hexgrad/Kokoro-82M) or [Higgs license](https://huggingface.co/bosonai/higgs-tts-3-4b/blob/main/LICENSE) before downloading. Rerun the same command to resume interrupted downloads.
+
+The default executable is `~/.local/bin/kirika`. Add `~/.local/bin` to your `PATH` if necessary. The examples below use `kirika` for the installed binary.
+
+If you skipped automatic startup, run `kirika serve` on the desktop or `kirika serve --headless` on a headless machine. From another terminal on a desktop, try
+
+```sh
+kirika status
+kirika speak --http "Installation completed."
+```
+
+## Choose a model and hardware
+
+Choose the [languages](#choose-speech-languages) you want during setup. For languages supported by both models, fresh installations use the hardware recommendations below. Choose `model`, `hardware`, `languages` or `voices` to adjust the recommendation. Choose `detect` to clear previous choices and recompute both. Enter keeps the displayed choices. Setup tests speech silently before saving the configuration.
+
+| Hardware | Default model | Default execution |
+| --- | --- | --- |
+| One selected dedicated GPU with at least 8 GiB total and 6 GiB free | Higgs Q8 (5.1 GB) | GPU |
+| Smaller GPU, shared or unknown memory, or no detected GPU | Kokoro Q8 (190 MB, or 933 MB with Japanese) | CPU |
+| Explicit CPU request on a fresh installation | Kokoro Q8 | CPU |
+| Explicit GPU request below the Higgs budget | Kokoro Q8 | GPU |
+
+For a 4 GB laptop, try the first command. Each line below is a separate setup choice.
+
+```sh
+kirika setup --model-family kokoro --backend cpu
+kirika setup --model-family kokoro --backend gpu
+kirika setup --model-family higgs --backend cuda
+kirika setup --model-family higgs --backend vulkan
+kirika setup --model-family auto --backend auto --device auto --yes
+```
+
+- **CPU** uses system RAM. Kokoro uses the portable worker and needs eSpeak NG language data for English and several other languages. See the [audio.cpp language requirements](https://github.com/0xShug0/audio.cpp/blob/main/docs/models/kokoro_tts.md#runtime-resources). On an i5-10400F a short English notification took about 1.1 seconds with Kokoro. Explicit `--model-family higgs --backend cpu` works but needs several GiB of RAM and can take minutes to initialize. A two-second clip took about 24 seconds to generate on that CPU.
+- **GPU** requires a physical GPU. `gpu` tries CUDA and then Vulkan. Use `cuda` or `vulkan` to require one API. See [device selection](#choose-the-gpu) for multiple cards.
+- **Automatic** picks the model during setup. At runtime `--backend auto` uses the GPU for Higgs and the CPU for Kokoro unless a GPU device is selected. A startup failure never triggers a second model download. CPU and GPU are separate modes without partial offloading.
+- **Switching** retains previous settings for omitted choices, including the model on older Higgs installations. Specify both flags to change both. Setup keeps previously downloaded models and Higgs recordings. For an external GGUF pass `--model /path/to/file.gguf` when switching back. Recent audio.cpp GGUFs identify their family. For ambiguous files supply `--model-family` as well.
+- **Verification** is available through `kirika paths --json`, `kirika doctor --local-only` and, while serving, `kirika status`. Live status includes `model_family`, `requested_backend`, `backend`, `device` and `default_voice`. Model selection lives on the server. HTTP and MCP clients use its active model.
+
+## Choose speech languages
+
+Enter language codes separated by commas, with the default first. For English and Japanese on a CPU, use the wizard or run
+
+```sh
+kirika setup --model-family kokoro --backend cpu --languages en,ja
+```
+
+To **add Japanese** to an existing installation, run `kirika setup --add-language ja` on the server. Stop a manually started server first. Setup keeps the existing hardware and default voice. To choose a different Japanese voice, add `--language-voice ja=jm_kumo`. Setup silently tests the selected languages before saving.
+
+- **Kokoro Compact** (190 MB) supports US and British English (`en-US`, `en-GB`), Spanish (`es`), French (`fr`), Hindi (`hi`), Italian (`it`), Brazilian Portuguese (`pt-BR`) and Mandarin (`zh`). Install the eSpeak NG runtime and language data for English diagnostics and other languages. Ubuntu packages are `libespeak-ng1` and `espeak-ng-data`.
+- **Kokoro Multilingual** (933 MB) adds the UniDic dictionary for Japanese (`ja`). Setup selects this file when you request Japanese and keeps any existing compact file. If you supply `--model` yourself, use the [multilingual GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/main/Kokoro-82M-GGUF). On Linux x86-64, setup uses `dpkg-deb` to extract a private copy of MeCab when needed. You can also install `libmecab2` or set `AUDIOCPP_MECAB_LIBRARY` to the absolute library path.
+- **Higgs** detects languages directly. Setup also has test sentences for German (`de`), Korean (`ko`), Polish (`pl`), Russian (`ru`) and Ukrainian (`uk`). The [full language list](https://huggingface.co/bosonai/higgs-tts-3-4b#supported-languages) is broader.
+
+Kokoro chooses one voice per request. Kana identifies Japanese. For Han characters alone, Kirika favors Mandarin unless Japanese is the default or Japanese is selected without Mandarin. For Latin text, Kirika chooses among configured languages and falls back to the default for uncertain results. Use `--language` to resolve ambiguity. A voice supplied directly or through a profile takes precedence. After setup, start the server again to try these examples.
+
+```sh
+kirika speak --http 'All tests passed.'
+kirika speak --http 'テストが完了しました。'
+kirika speak --http --language ja '先生'
+kirika speak --http --voice jm_kumo 'おはようございます。'
+```
+
+## Choose the GPU
+
+For a **4 GB laptop GPU**, choose Kokoro. The Higgs Q8 file alone is 4.75 GiB. In earlier tests on an RTX 3060, whole-board usage rose by 5.42 GiB on CUDA and 5.07 GiB on Vulkan. The [audio.cpp Q8 report](https://github.com/0xShug0/audio.cpp/blob/main/docs/reports/gguf_q8_performance.md) reports a 5.9 GiB peak for Higgs.
+
+Automatic GPU discovery prefers CUDA on NVIDIA hardware and tries Vulkan if CUDA is unavailable. Other supported GPUs use Vulkan. Explicit `cuda` and `vulkan` modes fail if the requested backend is unavailable. Software renderers are excluded. Once model loading starts, any error is returned directly.
+
+Use `--device` with a unique description substring, worker device name or PCI address. Prefer a PCI address such as `0000:01:00.0` to identify the same card across workers with different indexes. Multiple matching devices cause an error. Use `--device auto` to clear a selector. Selecting CPU also clears a saved GPU selector. You cannot specify CPU with a GPU device.
+
+`setup` and `init` save inference settings. Backend options on `serve`, standalone `speak` or `bench` apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed. To register both workers and enable automatic selection on an existing installation, run
+
+```sh
+kirika init --backend auto \
+  --cuda-engine .local/cuda/audiocpp_server \
+  --vulkan-engine .local/portable/audiocpp_server
+```
+
+You can supply just one worker. The legacy `--engine` path applies to any backend without a dedicated path. Repeating `init` preserves omitted settings and reuses the existing voice.
+
+## Storage and unattended setup
+
+Pass setup options to the release installer after `bash -s --`, or to the executable as shown below. These examples are separate installation choices.
+
+```sh
+kirika setup --models-dir /mnt/data/AI/models
+kirika setup --model /mnt/data/AI/models/higgs-audio-v3-tts-4b-q8_0.gguf
+kirika setup --home /mnt/data/kirika-app --models-dir /mnt/data/AI/models
+kirika setup --home /mnt/data/kirika-app --portable
+kirika setup --client --server desktop:8765 --token-file "$HOME/desktop.token" --yes
+kirika setup --headless --backend vulkan --yes
+```
+
+Use `--yes` to accept setup defaults and required downloads without prompts. Opt in to `--with-import` for [recording analysis](voices.md#import-recordings), `--systemd` for startup at login, and `--codex` or `--claude` for MCP registration. The installer leaves existing unrelated executables, shortcuts and registrations in place. Install missing system packages separately.
+
+| Choice | Storage behavior |
+| --- | --- |
+| Default | Uses [XDG directories](#file-locations). Workers and models live under `~/.local/share/kirika/`. |
+| `--models-dir DIR` | Store GGUF weights separately. A pre-existing custom directory is treated as shared. |
+| `--model FILE` | Read an existing GGUF in place. Kirika leaves the original file alone. |
+| `--home DIR` | Keep the executable, configuration, voices, engines, import tools, models, logs, cache and state under one private directory. Use a dedicated location outside the checkout. |
+| `--portable --home DIR` | Also skip the command shortcut, systemd and MCP registrations. Run `DIR/bin/kirika` directly. Temporary worker sockets still use the OS runtime directory. |
+
+The installed executable discovers its custom home when invoked through a shortcut or agent. Explicit flags take priority over `KIRIKA_HOME`, `KIRIKA_MODEL` and `KIRIKA_MODELS_DIR`, followed by saved settings and defaults. Use absolute paths in environment variables. Run `kirika paths` or `kirika paths --json` to check the effective locations. Use real directories without symlink components for managed paths.
+
+## File locations
+
+| Default location | Contents |
+| --- | --- |
+| `~/.config/kirika/config.toml` | Worker and model paths, `model_family`, `backend`, device selection, Higgs `voice_dir`, `languages`, `kokoro_voice` and `kokoro_voices` |
+| `~/.config/kirika/client.json` | Saved HTTP server address, private token file path and playback destination for the CLI and MCP |
+| `~/.config/kirika/token` | Private HTTP bearer token, mode `0600` |
+| `~/.local/share/kirika/voices/<name>/` | Matching `reference.wav` and `reference.txt` for each voice |
+| `~/.cache/kirika/errors/` | Spoken prompts keyed by model identity, reference or preset, and prompt set |
+| `~/.local/state/kirika/errors.log` | Redacted diagnostics, also written to stderr. One previous file is retained at 1 MiB. |
+
+The corresponding XDG variables are `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME`. Keep credentials, recordings and transcripts outside version control.
+
+## Diagnose setup and voice references
+
+```sh
+kirika doctor --remote-only --json
+kirika doctor --local-only
+kirika doctor --local-only --headless
+kirika inspect-voice assistant --json
+kirika inspect-voice assistant --preview --emotion happy
+```
+
+`doctor` checks the effective server address, credentials and playback readiness. The desktop build also checks local model, worker, voice library and audio setup. Use `--local-only` to check a desktop without a running service, `--headless` to skip the desktop sink check, or `--remote-only` to check the client route. Diagnostic failures produce a nonzero exit status.
+
+`inspect-voice` is a local desktop command. Omit the voice name to inspect the default. Its JSON includes reference details, transcripts and import metadata, which can contain private paths or speech. `--preview` plays an installed recording through PipeWire without synthesizing speech. Add `--emotion happy` or another installed expressive reference to preview that recording.
+
+## Optional systemd startup
+
+Choose startup at login in the wizard or run `kirika setup --systemd`.
+
+**Manual installation only.** Initialize Kirika and check foreground playback first. Stop the foreground process with Ctrl+C. Run the following commands from the repository root as your desktop user, without sudo. The [user unit](../systemd/kirika.service) runs `kirika serve` with your saved backend and default port. The agents continue to launch their own adapters.
+
+```sh
+cargo build --release --locked
+install -Dm755 target/release/kirika "$HOME/.local/bin/kirika"
+install -Dm644 systemd/kirika.service "$HOME/.config/systemd/user/kirika.service"
+systemd-analyze --user verify "$HOME/.config/systemd/user/kirika.service"
+systemctl --user daemon-reload
+systemctl --user enable --now kirika.service
+systemctl --user status kirika.service --no-pager
+"$HOME/.local/bin/kirika" status
+```
+
+The unit waits for PipeWire and WirePlumber startup. Kirika retries audio discovery while the device comes online. The process can be active while the GPU is warming up. Wait for `"ready":true` from `kirika status` before sending messages. Inspect or follow startup and recovery logs with `journalctl --user -u kirika.service -n 50 -f`.
+
+The [restart policy](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) retries a failed process after five seconds. To upgrade, repeat the build and binary installation, then run `systemctl --user restart kirika.service`. If the unit changed, reinstall it and run `systemctl --user daemon-reload` before restarting. Restart agent sessions to load a rebuilt adapter.
+
+To [listen on all IPv4 interfaces](remote.md#listen-on-all-ipv4-interfaces) under systemd, run `systemctl --user edit kirika.service`, save this override and run `systemctl --user restart kirika.service`. The empty line for `ExecStart` clears the original command.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/kirika serve --bind 0.0.0.0
+```
+
+To [disable login startup](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html) and return to the foreground workflow, run
+
+```sh
+systemctl --user disable --now kirika.service
+./target/release/kirika serve
+```
+
+## Maintenance and removal
+
+```sh
+kirika repair
+kirika update
+kirika setup --move-models /mnt/new-disk/models
+kirika setup --move-home /mnt/new-disk/kirika-app
+```
+
+Repair verifies the installation and restores missing downloadable components. Update uses the release installer, so it requires a published release. Stop any manually started server before maintenance. Migration copies and verifies managed files before removing originals. Choose a new directory for a home move. Shared or external models stay in place. Keep backups of personal recordings and independently maintained configuration. After moving, run the new executable and update any shell overrides or manually configured launchers.
+
+Preview the exact file list first. Use one of the removal commands that follows.
+
+```sh
+kirika uninstall --dry-run
+kirika uninstall
+kirika uninstall --remove-models
+kirika uninstall --purge
+```
+
+- **Default removal** removes the installed executable, workers, import tools, managed cache, partial downloads and installer-created integrations. It keeps weights, settings, credentials, logs and voices for reinstall.
+- **`--remove-models`** also removes weights downloaded into private storage.
+- **`--purge`** additionally removes tracked personal files. Voice references require a second confirmation. For unattended purge with voices use `--purge --yes --confirm-voices`. Add `--dry-run` to preview any mode.
+
+Kirika uses a private `installation.json` in its state directory to track ownership. It leaves unrelated files, shared models, original recordings, system packages and changed files in place. Missing or invalid records block automatic removal. Keep the record if you plan to reinstall or remove retained files later. After default removal, use a fresh binary with the same `--home` or XDG settings to run another removal command.
