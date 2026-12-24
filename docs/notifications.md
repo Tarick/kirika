@@ -10,6 +10,8 @@ kirika serve
 
 In a second terminal, run `kirika status`. Wait for `"ready":true` and check that `mode` is `live`. The server warms up the model, checks the spoken error cache and tests the audio output silently. The readiness response includes a separate availability flag for each playback destination.
 
+If `audio` is `unavailable`, run `wpctl inspect @DEFAULT_AUDIO_SINK@` as the user running Kirika. When an MCP host omits both `PIPEWIRE_RUNTIME_DIR` and `XDG_RUNTIME_DIR`, Kirika looks for PipeWire in `/run/user/<uid>`. For a custom session, set `PIPEWIRE_RUNTIME_DIR` in the environment that starts Kirika.
+
 Kokoro [selects a voice by language](setup.md#choose-speech-languages). The examples below use Higgs, which supports mixing languages. For either model, `--language` also selects optional [pronunciation rules](#delivery-profiles-and-pronunciation).
 
 ```sh

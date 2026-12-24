@@ -1,5 +1,5 @@
 use crate::audio::{BYTES_PER_MS, PREBUFFER_MS, onset};
-use crate::process::child;
+use crate::process::pipewire_child;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     process::Stdio,
@@ -75,7 +75,7 @@ impl Player {
 }
 
 pub async fn sink_present() -> bool {
-    let mut inspect = child("wpctl");
+    let mut inspect = pipewire_child("wpctl");
     inspect
         .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
         .stdout(Stdio::null())
@@ -105,11 +105,11 @@ pub async fn check(isolated: bool, sample: &[u8]) -> Result<()> {
 fn stream(program: &str, name: Option<&str>) -> Command {
     let mut cmd = if program == "pw-record" {
         // Avoid a full stdout buffer of extra latency on the monitor path.
-        let mut cmd = child("stdbuf");
+        let mut cmd = pipewire_child("stdbuf");
         cmd.args(["-o0", program]);
         cmd
     } else {
-        child(program)
+        pipewire_child(program)
     };
     cmd.args(crate::protocol::PCM_ARGS);
     if let Some(name) = name {
@@ -125,7 +125,7 @@ async fn link(name: &str) -> Result<()> {
     let output = format!("{name}-out:output_MONO");
     let input = format!("{name}-in:input_MONO");
     for _ in 0..50 {
-        let status = child("pw-link")
+        let status = pipewire_child("pw-link")
             .args(["-w", &output, &input])
             .stderr(Stdio::null())
             .status()
@@ -177,7 +177,7 @@ async fn play(
         .spawn()
         .context("start isolated PipeWire monitor")?;
     // Only retain the xrun counter of this process's output stream.
-    let mut profiler = child("stdbuf")
+    let mut profiler = pipewire_child("stdbuf")
         .args(["-oL", "pw-profiler", "-J", "-o", "/dev/stdout"])
         .stdout(Stdio::piped())
         .spawn()

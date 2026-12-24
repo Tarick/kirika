@@ -140,7 +140,7 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
             Kind::Personal | Kind::Lock => n.config.join(path.strip_prefix(&p.config)?),
             Kind::Log => n.logs.join(path.strip_prefix(&p.logs)?),
             Kind::Cache => n.cache.join(path.strip_prefix(&p.cache)?),
-            Kind::Shortcut | Kind::Completion | Kind::Service => continue,
+            Kind::Shortcut | Kind::Completion | Kind::Skill | Kind::Service => continue,
             Kind::Import | Kind::Worker | Kind::Voice => n.data.join(path.strip_prefix(&p.data)?),
         };
         if dest == *path {

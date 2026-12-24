@@ -27,6 +27,7 @@ pub enum Kind {
     Log,
     Shortcut,
     Completion,
+    Skill,
     Service,
 }
 
@@ -301,6 +302,9 @@ impl Manifest {
             Kind::Completion => {
                 !self.portable && completions::paths(self)?.iter().any(|(_, p)| p == path)
             }
+            Kind::Skill => {
+                !self.portable && integrations::skill_paths()?.iter().any(|(_, p)| p == path)
+            }
             Kind::Service => !self.portable && path == unit()?,
             Kind::Worker => path.starts_with(p.data.join("engines")),
             Kind::Import => path.starts_with(p.data.join("import")),
@@ -426,6 +430,41 @@ impl Manifest {
             entry.check(path)?;
         }
         Ok(())
+    }
+
+    // Optional agent and shell files may already belong to the user.
+    pub fn install_generated(
+        &mut self,
+        path: &Path,
+        kind: Kind,
+        generate: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let missing = absent(path)?;
+        if !missing {
+            let Some(entry) = self.files.get(path).filter(|e| e.kind == kind) else {
+                eprintln!("Keeping existing {}", path.display());
+                return Ok(());
+            };
+            if entry.check(path).is_err() {
+                eprintln!("Keeping modified {}", path.display());
+                return Ok(());
+            }
+        }
+        let contents = generate()?;
+        if !missing && self.files[path].digest == digest(&contents[..])? {
+            return Ok(());
+        }
+        let parent = path.parent().unwrap();
+        self.mkdir(parent)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&contents)?;
+        if missing {
+            tmp.persist_noclobber(path)?;
+        } else {
+            tmp.persist(path)?;
+        }
+        self.record(path, kind)?;
+        self.save()
     }
 
     pub fn cleanup(&mut self) -> Result<()> {

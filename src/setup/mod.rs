@@ -72,10 +72,10 @@ pub struct Options {
     /// Enable the user service at login (same as --startup login).
     #[arg(long)]
     systemd: bool,
-    /// Register the MCP adapter with Codex.
+    /// Register the MCP adapter and install the kirika-mcp skill for Codex.
     #[arg(long)]
     codex: bool,
-    /// Register the MCP adapter with Claude Code at user scope.
+    /// Register the MCP adapter and install the kirika-mcp skill for Claude Code at user scope.
     #[arg(long)]
     claude: bool,
     /// Use defaults without prompts, including consent to download model weights.
@@ -210,8 +210,9 @@ pub fn wizard(cli: &mut Cli) -> Result<()> {
         }
     }
     if !o.portable {
-        o.codex = o.codex || confirm("Register with Codex?")?;
-        o.claude = o.claude || confirm("Register with Claude Code?")?;
+        o.codex = o.codex || confirm("Register MCP and install the kirika-mcp skill for Codex?")?;
+        o.claude =
+            o.claude || confirm("Register MCP and install the kirika-mcp skill for Claude Code?")?;
     }
     Ok(())
 }
@@ -415,6 +416,9 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
     if o.codex || o.claude {
         eprintln!("Register selected MCP integrations");
+    }
+    for path in integrations::selected_skills(&initial, o)? {
+        eprintln!("Install or update skill {}", path.display());
     }
     ensure!(o.yes || confirm("Proceed with installation?")?, "cancelled");
     initial.mkdir(&p.state)?;

@@ -48,7 +48,7 @@ Choose **Desktop** and select your languages. Setup recommends a model for your 
 | [Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M) | CPU or smaller GPU, up to 54 built-in voices | 190 MB, or 933 MB with Japanese |
 | [Higgs Audio v3 4B](https://huggingface.co/bosonai/higgs-tts-3-4b) | Multilingual speech, expressive delivery and custom voices on a larger GPU | 5.1 GB |
 
-Setup installs `kirika` in `~/.local/bin` by default. Add that directory to your `PATH` if needed. For [Codex or Claude Code](docs/agents.md), choose MCP registration during setup. The first local tool call starts a shared background service. After 15 idle minutes, it releases the model and reloads it for the next speech request. No systemd or administrator access is needed for this mode.
+Setup installs `kirika` in `~/.local/bin` by default. Add that directory to your `PATH` if needed. For [Codex or Claude Code](docs/agents.md), choose MCP registration during setup to also install the `kirika-mcp` skill. Ask for speech explicitly, for example “Announce the test result aloud.” The first local tool call starts a shared background service. After 15 idle minutes, it releases the model and reloads it for the next speech request. No systemd or administrator access is needed for this mode.
 
 For a CLI-only test, start the server in a terminal if it isn’t already running.
 
@@ -86,7 +86,7 @@ By default, server playback returns a job ID as soon as the message joins the qu
 - [Customize notifications](docs/notifications.md) — priorities, voices, pronunciation and quiet hours
 - [Create a Higgs voice](docs/voices.md) — recording imports, previews and backups
 - [Listen on a laptop](docs/remote.md) — client setup, SSH and headless servers
-- [Connect Codex or Claude Code](docs/agents.md) — MCP registration and example instructions
+- [Connect Codex or Claude Code](docs/agents.md) — MCP registration and the voice notification skill
 - [Use the HTTP API](docs/http.md) — curl examples, endpoints, streaming and safe retries
 
 ## Development checks

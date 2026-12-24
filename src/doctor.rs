@@ -254,11 +254,11 @@ fn readiness_respects_the_requested_destination_and_redacts_extra_fields() {
     );
 }
 
-async fn command_ok(program: &str, args: &[&str]) -> bool {
+async fn pipewire_command_ok(program: &str, args: &[&str]) -> bool {
     matches!(
         timeout(
             Duration::from_secs(2),
-            process::child(program)
+            process::pipewire_child(program)
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -271,8 +271,8 @@ async fn command_ok(program: &str, args: &[&str]) -> bool {
 
 async fn pipewire(check: &'static str, report: &mut Report) {
     let (player, sink) = tokio::join!(
-        command_ok("pw-play", &["--version"]),
-        command_ok("wpctl", &["inspect", "@DEFAULT_AUDIO_SINK@"]),
+        pipewire_command_ok("pw-play", &["--version"]),
+        pipewire_command_ok("wpctl", &["inspect", "@DEFAULT_AUDIO_SINK@"]),
     );
     let result = (|| {
         ensure!(player, "Cannot run pw-play. Install the PipeWire utilities");

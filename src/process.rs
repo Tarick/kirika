@@ -1,13 +1,13 @@
 //! Child lifetime and the server's private worker socket files.
 #[cfg(feature = "server")]
 use anyhow::{Result, ensure};
+use std::{env, ffi::OsStr, io};
 #[cfg(feature = "server")]
 use std::{
-    env, fs,
+    fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
-use std::{ffi::OsStr, io};
 use tokio::process::Command;
 
 pub fn child(program: impl AsRef<OsStr>) -> Command {
@@ -32,6 +32,17 @@ pub fn child(program: impl AsRef<OsStr>) -> Command {
                 Ok(())
             });
         }
+    }
+    cmd
+}
+
+pub fn pipewire_child(program: &str) -> Command {
+    let mut cmd = child(program);
+    // MCP hosts can omit the desktop session environment. Keep the fallback
+    // local to PipeWire tools so it never changes worker or application paths.
+    if env::var_os("PIPEWIRE_RUNTIME_DIR").is_none() && env::var_os("XDG_RUNTIME_DIR").is_none() {
+        let uid = rustix::process::geteuid().as_raw();
+        cmd.env("PIPEWIRE_RUNTIME_DIR", format!("/run/user/{uid}"));
     }
     cmd
 }

@@ -10,6 +10,9 @@ use std::{
 use tempfile::tempdir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_kirika");
+const CODEX_SKILL: &str = ".agents/skills/kirika-mcp/SKILL.md";
+const CLAUDE_SKILL: &str = ".claude/skills/kirika-mcp/SKILL.md";
+const SKILL: &str = include_str!("../skills/kirika-mcp/SKILL.md");
 
 fn run(root: &Path, exe: impl AsRef<Path>, args: &[&str]) -> Command {
     let mut cmd = Command::new(exe.as_ref());
@@ -58,6 +61,7 @@ fn portable_client_round_trip_and_relocation() -> Result<()> {
     ))?;
     let exe = home.join("bin/kirika");
     ensure!(!root.join(".local").exists());
+    assert!(!root.join(CODEX_SKILL).exists() && !root.join(CLAUDE_SKILL).exists());
     let paths: Value =
         serde_json::from_slice(&ok(&mut run(root, &exe, &["paths", "--json"]))?.stdout)?;
     assert_eq!(paths["models"], weights.to_str().unwrap());
@@ -104,6 +108,7 @@ fn shell_completions_follow_the_build_and_survive_until_uninstall() -> Result<()
     let zsh = data.join("zsh/site-functions/_kirika");
     let invoke = |args: &[&str]| ok(run(root, BIN, args).env("XDG_DATA_HOME", &data));
     invoke(&["setup", "--client", "--yes"])?;
+    assert!(!root.join(CODEX_SKILL).exists() && !root.join(CLAUDE_SKILL).exists());
     let script = fs::read_to_string(&bash)?;
     assert_eq!(
         String::from_utf8(invoke(&["completions", "bash"])?.stdout)?,
@@ -127,6 +132,80 @@ fn shell_completions_follow_the_build_and_survive_until_uninstall() -> Result<()
     }
     invoke(&["uninstall", "--yes"])?;
     assert!(!bash.exists() && !zsh.exists());
+    Ok(())
+}
+
+#[test]
+fn agent_skills_follow_registration_and_survive_release_updates() -> Result<()> {
+    let t = tempdir()?;
+    let root = t.path();
+    let path = format!("{}:/usr/bin:/bin", root.display());
+    let codex = root.join(CODEX_SKILL);
+    let claude = root.join(CLAUDE_SKILL);
+    let exe = root.join(".local/bin/kirika");
+    // Setup owns the Codex registration. Claude already points at this binary.
+    for (tool, script) in [
+        (
+            "codex",
+            r#"#!/bin/sh
+case "$2" in
+    get) echo "No MCP server" >&2; exit 1 ;;
+    add) touch "$HOME/registered" ;;
+    *) exit 1 ;;
+esac
+"#,
+        ),
+        (
+            "claude",
+            r#"#!/bin/sh
+[ "$2" = get ] || exit 1
+printf 'Scope: User\nCommand: %s/.local/bin/kirika\nArgs: mcp\n' "$HOME"
+"#,
+        ),
+        (
+            "curl",
+            r#"#!/bin/sh
+set -eu
+while [ "$1" != "-o" ]; do shift; done
+case "$2" in
+    */SHA256SUMS) sha256sum "$RELEASE" | awk -v arch="$(uname -m)" '{print $1 "  kirika-client-linux-" arch}' > "$2" ;;
+    *) cp "$RELEASE" "$2" ;;
+esac
+"#,
+        ),
+    ] {
+        fs::write(root.join(tool), script)?;
+        fs::set_permissions(root.join(tool), fs::Permissions::from_mode(0o700))?;
+    }
+    // A registration without a managed skill also represents a pre-skill install.
+    fs::create_dir_all(codex.parent().unwrap())?;
+    fs::write(&codex, "my skill")?;
+    ok(run(root, BIN, &["setup", "--client", "--yes", "--codex"]).env("PATH", &path))?;
+    assert!(root.join("registered").exists());
+    assert_eq!(fs::read_to_string(&codex)?, "my skill");
+    assert!(!claude.exists());
+    ok(run(root, &exe, &["setup", "--client", "--yes", "--claude"]).env("PATH", &path))?;
+    assert_eq!(fs::read_to_string(&claude)?, SKILL);
+    fs::remove_file(&codex)?;
+    fs::remove_file(&claude)?;
+    ok(run(root, &exe, &["update"])
+        .env("PATH", &path)
+        .env("RELEASE", BIN))?;
+    assert_eq!(fs::read_to_string(&codex)?, SKILL);
+    assert_eq!(fs::read_to_string(&claude)?, SKILL);
+    fs::remove_file(&claude)?;
+    ok(run(root, &exe, &["repair"]).env("PATH", &path))?;
+    assert_eq!(fs::read_to_string(&claude)?, SKILL);
+    fs::write(&codex, "edited")?;
+    ok(&mut run(root, &exe, &["setup", "--client", "--yes"]))?;
+    assert_eq!(fs::read_to_string(&codex)?, "edited");
+    let out = run(root, &exe, &["uninstall", "--yes"])
+        .env("PATH", &path)
+        .output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stdout)?.contains("changed or unsafe"));
+    assert_eq!(fs::read_to_string(&codex)?, "edited");
+    assert!(!claude.exists());
     Ok(())
 }
 

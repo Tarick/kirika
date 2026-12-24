@@ -139,7 +139,7 @@ kirika setup --client --server desktop:8765 --token-file "$HOME/desktop.token" -
 kirika setup --headless --backend vulkan --yes
 ```
 
-Use `--yes` to accept setup defaults and required downloads without prompts. Opt in to `--with-import` for [recording analysis](voices.md#import-recordings), `--systemd` for startup at login, and `--codex` or `--claude` for MCP registration. The installer leaves existing unrelated executables, shortcuts and registrations in place. Install missing system packages separately.
+Use `--yes` to accept setup defaults and required downloads without prompts. Opt in to `--with-import` for [recording analysis](voices.md#import-recordings), `--systemd` for startup at login, and `--codex` or `--claude` for [MCP registration and the kirika-mcp skill](agents.md). The installer leaves existing unrelated executables, shortcuts and registrations in place. Install missing system packages separately.
 
 | Choice | Storage behavior |
 | --- | --- |
@@ -147,7 +147,7 @@ Use `--yes` to accept setup defaults and required downloads without prompts. Opt
 | `--models-dir DIR` | Store GGUF weights separately. A pre-existing custom directory is treated as shared. |
 | `--model FILE` | Read an existing GGUF in place. Kirika leaves the original file alone. |
 | `--home DIR` | Keep the executable, configuration, voices, engines, import tools, models, logs, cache and state under one private directory. Use a dedicated location outside the checkout. |
-| `--portable --home DIR` | Also skip the command shortcut, shell completions, systemd and MCP registrations. Run `DIR/bin/kirika` directly. Temporary worker sockets still use the OS runtime directory. |
+| `--portable --home DIR` | Also skip the command shortcut, shell completions, systemd, MCP registrations and agent skills. Run `DIR/bin/kirika` directly. Temporary worker sockets still use the OS runtime directory. |
 
 The installed executable discovers its custom home when invoked through a shortcut or agent. Explicit flags take priority over `KIRIKA_HOME`, `KIRIKA_MODEL` and `KIRIKA_MODELS_DIR`, followed by saved settings and defaults. Use absolute paths in environment variables. Run `kirika paths` or `kirika paths --json` to check the effective locations. Use real directories without symlink components for managed paths.
 
@@ -247,7 +247,7 @@ kirika uninstall --remove-models
 kirika uninstall --purge
 ```
 
-- **Default removal** removes the installed executable, workers, import tools, managed cache, partial downloads, unmodified completion scripts and installer-created integrations. It keeps weights, settings, credentials, logs and voices for reinstall.
+- **Default removal** removes the installed executable, workers, import tools, managed cache, partial downloads, unmodified completion scripts and skills, and installer-created integrations. It keeps weights, settings, credentials, logs and voices for reinstall.
 - **`--remove-models`** also removes weights downloaded into private storage.
 - **`--purge`** additionally removes tracked personal files. Voice references require a second confirmation. For unattended purge with voices use `--purge --yes --confirm-voices`. Add `--dry-run` to preview any mode.
 

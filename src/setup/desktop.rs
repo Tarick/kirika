@@ -394,7 +394,8 @@ pub async fn prepare(m: &mut Manifest, plan: selection::Plan) -> Result<Config> 
     if !m.headless {
         checked(Command::new("pw-play").arg("--version"))?;
         checked(
-            Command::new("wpctl")
+            crate::process::pipewire_child("wpctl")
+                .as_std_mut()
                 .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
                 .stdout(std::process::Stdio::null()),
         )

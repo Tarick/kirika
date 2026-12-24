@@ -537,7 +537,7 @@ fn stream_id(response: &reqwest::Response) -> Option<String> {
 // response even if pw-play fails, so the server can receive a negative ack.
 async fn play_stream(mut response: reqwest::Response) -> Result<()> {
     let first = response.chunk().await?.context("empty audio stream")?;
-    let mut player = process::child("pw-play")
+    let mut player = process::pipewire_child("pw-play")
         .args(PCM_ARGS)
         .arg("-")
         .stdin(Stdio::piped())

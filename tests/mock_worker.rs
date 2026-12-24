@@ -99,7 +99,11 @@ fn configured(root: &Path) -> Command {
 }
 
 async fn start(root: &Path, extra: &[&str]) -> Result<(Child, String)> {
-    let mut child = configured(root)
+    start_with(&mut configured(root), extra).await
+}
+
+async fn start_with(cmd: &mut Command, extra: &[&str]) -> Result<(Child, String)> {
+    let mut child = cmd
         .args(["serve", "--port", "0"])
         .args(extra)
         .stderr(Stdio::piped())
@@ -382,6 +386,44 @@ async fn standalone_long_speech_with_cue_writes_one_valid_wav() -> Result<()> {
         .await?;
     ensure!(!again.status.success(), "existing output was clobbered");
     ensure!(fs::read(&output)? == before, "existing output changed");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds a loopback TCP listener"]
+async fn server_discovers_pipewire_without_a_desktop_environment_and_respects_overrides()
+-> Result<()> {
+    let temp = TempDir::new()?;
+    let root = temp.path();
+    profile(root)?;
+    for program in ["wpctl", "pw-play"] {
+        fs::write(
+            root.join("bin").join(program),
+            r#"#!/bin/sh
+[ "${PIPEWIRE_RUNTIME_DIR-${XDG_RUNTIME_DIR}}" = "$EXPECTED_RUNTIME" ] || exit 1
+if [ "$1" = "--raw" ]; then cat >/dev/null; fi
+"#,
+        )?;
+    }
+    let default = format!("/run/user/{}", rustix::process::geteuid().as_raw());
+    for (xdg, pipewire, expected) in [
+        (None, None, default.as_str()),
+        (Some("/xdg"), None, "/xdg"),
+        (None, Some("/pipewire"), "/pipewire"),
+    ] {
+        let mut cmd = configured(root);
+        cmd.env_remove("XDG_RUNTIME_DIR")
+            .env("EXPECTED_RUNTIME", expected);
+        if let Some(dir) = xdg {
+            cmd.env("XDG_RUNTIME_DIR", dir);
+        }
+        if let Some(dir) = pipewire {
+            cmd.env("PIPEWIRE_RUNTIME_DIR", dir);
+        }
+        let (server, port) = start_with(&mut cmd, &[]).await?;
+        wait_ready(root, &port).await?;
+        stop(server).await?;
+    }
     Ok(())
 }
 

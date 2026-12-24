@@ -49,43 +49,21 @@ pub fn install(m: &mut Manifest) -> Result<()> {
             .is_some_and(|e| e.kind == Kind::Binary),
         "cannot generate completions with an untracked executable"
     );
+    // Repair can be invoked by a different build with different features.
+    let exe = m.paths.executable.clone();
     for (shell, path) in paths(m)? {
-        let missing = absent(&path)?;
-        if !missing {
-            let Some(entry) = m.files.get(&path).filter(|e| e.kind == Kind::Completion) else {
-                eprintln!("Keeping existing {}", path.display());
-                continue;
-            };
-            if entry.check(&path).is_err() {
-                eprintln!("Keeping modified {}", path.display());
-                continue;
-            }
-        }
-        // Repair can be invoked by a different build with different features.
-        let out = Command::new(&m.paths.executable)
-            .args(["completions", &shell.to_string()])
-            .output()
-            .context("generate completions with installed Kirika")?;
-        ensure!(
-            out.status.success() && !out.stdout.is_empty(),
-            "installed Kirika could not generate {shell} completions: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-        let script = out.stdout;
-        if !missing && m.files[&path].digest == manifest::digest(&script[..])? {
-            continue;
-        }
-        let parent = path.parent().unwrap();
-        m.mkdir(parent)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        tmp.write_all(&script)?;
-        if missing {
-            tmp.persist_noclobber(&path)?;
-        } else {
-            tmp.persist(&path)?;
-        }
-        m.record(&path, Kind::Completion)?;
-        m.save()?;
+        m.install_generated(&path, Kind::Completion, || {
+            let out = Command::new(&exe)
+                .args(["completions", &shell.to_string()])
+                .output()
+                .context("generate completions with installed Kirika")?;
+            ensure!(
+                out.status.success() && !out.stdout.is_empty(),
+                "installed Kirika could not generate {shell} completions: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            Ok(out.stdout)
+        })?;
     }
     Ok(())
 }

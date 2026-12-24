@@ -60,7 +60,7 @@ fn failure(code: &str, message: &str) -> CallToolResult {
 
 #[tool_router]
 impl Adapter {
-    /// Speak a notification at the configured playback destination. Use speech_status
+    /// Speak only when the user explicitly requests a voice notification. Use speech_status
     /// with the returned id to check playback. Use a fresh event_id for each new event.
     #[tool(annotations(
         read_only_hint = false,

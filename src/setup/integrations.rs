@@ -141,6 +141,42 @@ pub fn set_startup(m: &mut Manifest, o: &Options, restart: &mut Restart) -> Resu
     m.save()
 }
 
+const SKILL: &[u8] = include_bytes!("../../skills/kirika-mcp/SKILL.md");
+
+pub(super) fn skill_paths() -> Result<[(&'static str, PathBuf); 2]> {
+    let home = PathBuf::from(env::var_os("HOME").context("set HOME for agent skills")?);
+    ensure!(home.is_absolute(), "HOME must be absolute for agent skills");
+    Ok([
+        ("codex", home.join(".agents/skills/kirika-mcp/SKILL.md")),
+        ("claude", home.join(".claude/skills/kirika-mcp/SKILL.md")),
+    ])
+}
+
+pub(super) fn selected_skills(m: &Manifest, o: &Options) -> Result<Vec<PathBuf>> {
+    if m.portable {
+        return Ok(Vec::new());
+    }
+    // Updates run setup without the agent flags. A managed registration can
+    // predate skills, and a managed skill can accompany a manual registration.
+    Ok(skill_paths()?
+        .into_iter()
+        .filter(|(tool, path)| {
+            (*tool == "codex" && o.codex)
+                || (*tool == "claude" && o.claude)
+                || m.integrations.contains(*tool)
+                || m.files.get(path).is_some_and(|e| e.kind == Kind::Skill)
+        })
+        .map(|(_, path)| path)
+        .collect())
+}
+
+fn install_skills(m: &mut Manifest, o: &Options) -> Result<()> {
+    for path in selected_skills(m, o)? {
+        m.install_generated(&path, Kind::Skill, || Ok(SKILL.to_vec()))?;
+    }
+    Ok(())
+}
+
 pub fn install(m: &mut Manifest, o: &Options) -> Result<()> {
     if o.login() {
         service(m)?;
@@ -151,7 +187,7 @@ pub fn install(m: &mut Manifest, o: &Options) -> Result<()> {
     if o.claude {
         register(m, "claude")?;
     }
-    Ok(())
+    install_skills(m, o)
 }
 
 pub fn restore(m: &mut Manifest) -> Result<()> {
@@ -161,7 +197,7 @@ pub fn restore(m: &mut Manifest) -> Result<()> {
     for tool in m.integrations.clone() {
         register(m, &tool)?;
     }
-    Ok(())
+    install_skills(m, &Options::default())
 }
 
 fn disable(m: &Manifest, unit: &Path) -> Result<()> {

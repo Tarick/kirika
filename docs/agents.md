@@ -1,6 +1,21 @@
 # Connect Codex and Claude Code
 
-To set up a local desktop and register the adapter in one step, run `kirika setup --codex` or `kirika setup --claude`. Choose **on demand** for the default startup behavior. If you already registered during [setup](setup.md), open a new agent session and try `list_voices`.
+Run `kirika setup --codex` or `kirika setup --claude` to register the adapter and install the **kirika-mcp** skill. Use both flags for both agents. Add `--client` on a [laptop using a remote server](remote.md). For a local desktop, choose **on demand** for the default startup behavior.
+
+## Request a voice notification
+
+Open a new agent session and ask “Run the tests and announce the result aloud.” The skill instructs the agent to speak once when the tests finish. “Run the tests and let me know” gets a chat reply only. You can also ask for specific events, such as “For this task, give me a voice notification whenever you need my input.”
+
+The skill uses the configured voice unless you request another. It leaves ordinary progress updates silent. Remove any older instructions in `AGENTS.md` or `CLAUDE.md` that ask for automatic announcements. Kirika leaves those files untouched.
+
+| Agent | User skill installed by setup |
+| --- | --- |
+| [Codex](https://developers.openai.com/codex/skills/) | `~/.agents/skills/kirika-mcp/SKILL.md` |
+| [Claude Code](https://code.claude.com/docs/en/skills) | `~/.claude/skills/kirika-mcp/SKILL.md` |
+
+Rerunning setup or running `kirika update` refreshes managed skills and adds the skill for agents registered by older Kirika installers. Existing user files and edited skills stay in place. If you registered manually, rerun setup with the matching flag and the same installation options, or copy the [bundled skill](../skills/kirika-mcp/SKILL.md) to the path above and maintain it yourself.
+
+## Manual MCP registration
 
 To register an existing installation manually, use the commands below. The examples use the default installation path. For a [remote desktop](remote.md#register-the-laptops-mcp-adapter), register the laptop binary instead.
 
@@ -47,18 +62,6 @@ After **15 minutes without work** the service releases the model. HTTP stays ava
 | `stop_speech` | `{}` | Cancels active and pending jobs for all clients. |
 
 MCP `speak` accepts the same speech fields as HTTP. Set `"wait":true` to wait for its terminal state.
-
-## Example instructions for AI agents
-
-Paste this into `AGENTS.md` for Codex or `CLAUDE.md` for Claude Code. Replace `kirika` with your preferred voice.
-
-> Before the first spoken update in a session, call Kirika’s `list_voices` with `{}`. Use `kirika` if listed, otherwise use the returned `default_voice`. Pass the chosen name in `voice`.
->
-> Call `speak` once when a requested build finishes or you need my input. Write one short sentence in the conversation language. Keep secrets, raw logs, paths and control tags out of `text`.
->
-> If the server uses Higgs, give successful builds an `emotion` of `elation`. Use `relief` after fixing a stubborn failure. For Kokoro or an unknown model, omit emotion, effects, style, speed and pitch.
->
-> Give each event a fresh `event_id`. Reuse it only when retrying the exact same arguments. If a response includes an `id`, use `speech_status` to check playback. Report any failure in chat.
 
 Example `speak` arguments for a Higgs server with a voice named `kirika`
 
