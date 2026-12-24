@@ -89,13 +89,23 @@ impl Device {
             })
     }
 
-    fn usable(&self, backend: Backend) -> bool {
+    pub fn integrated(&self) -> bool {
+        self.kind == "igpu"
+    }
+
+    fn usable(&self, backend: Backend, explicit: bool) -> bool {
+        if self.backend != backend.name() {
+            return false;
+        }
         if backend == Backend::Cpu {
-            return self.kind == "cpu" && self.backend == "cpu";
+            return self.kind == "cpu";
+        }
+        // An explicit Vulkan selector can address any device exposed by that backend.
+        if backend == Backend::Vulkan && explicit {
+            return true;
         }
         let desc = self.description.to_ascii_lowercase();
-        self.kind == "gpu"
-            && self.backend == backend.name()
+        (self.kind == "gpu" || (backend == Backend::Vulkan && self.integrated()))
             && !["llvmpipe", "lavapipe", "swiftshader", "software rasterizer"]
                 .iter()
                 .any(|name| desc.contains(name))
@@ -188,15 +198,10 @@ async fn probe(cfg: &Config, backend: Backend) -> Result<Probe> {
     );
     let json = inspect(&engine, &["--backend", name, "--list-devices", "--json"]).await?;
     let inventory: Inventory = serde_json::from_str(&json).context("invalid worker device list")?;
-    let devices = inventory
-        .devices
-        .into_iter()
-        .filter(|d| d.usable(backend))
-        .collect();
     Ok(Probe {
         engine,
         build: version.trim().into(),
-        devices,
+        devices: inventory.devices,
     })
 }
 
@@ -204,12 +209,20 @@ fn choose(
     mut probe: Probe,
     backend: Backend,
     selector: Option<&str>,
-    auto: bool,
+    mode: Mode,
 ) -> Result<Option<Runtime>> {
+    let explicit = mode == Mode::Vulkan && selector.is_some();
+    probe.devices.retain(|d| d.usable(backend, explicit));
     if let Some(selector) = selector {
         probe.devices.retain(|d| d.matches(selector));
-    } else if auto && probe.devices.iter().any(Device::nvidia) {
-        probe.devices.retain(Device::nvidia);
+    } else {
+        // Keep the previous default on hybrid systems while allowing an integrated GPU alone.
+        if backend == Backend::Vulkan && probe.devices.iter().any(|d| d.kind == "gpu") {
+            probe.devices.retain(|d| d.kind == "gpu");
+        }
+        if matches!(mode, Mode::Gpu | Mode::Auto) && probe.devices.iter().any(Device::nvidia) {
+            probe.devices.retain(Device::nvidia);
+        }
     }
     ensure!(
         probe.devices.len() <= 1,
@@ -296,13 +309,7 @@ impl Runtime {
                 }
             };
             // Ambiguous selectors are user errors. Never resolve them by switching APIs.
-            let Some(mut runtime) = choose(
-                detected,
-                backend,
-                selector,
-                matches!(mode, Mode::Auto | Mode::Gpu),
-            )?
-            else {
+            let Some(mut runtime) = choose(detected, backend, selector, mode)? else {
                 issues.push(format!(
                     "{name}: no device matching {}",
                     selector.unwrap_or("any device")
@@ -345,9 +352,9 @@ pub(crate) mod tests {
             assert_eq!(b, Backend::Cpu);
             let mut p = inventory(b, &["CPU"]);
             let device = &mut p.devices[0];
-            assert!(!device.usable(b));
+            assert!(!device.usable(b, false));
             device.kind = "cpu".into();
-            assert!(device.usable(b));
+            assert!(device.usable(b, false));
             Ok(p)
         })
         .await?;
@@ -484,6 +491,78 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn vulkan_can_select_either_gpu_on_a_hybrid_system() -> Result<()> {
+        async fn hybrid(backend: Backend) -> Result<Probe> {
+            if backend == Backend::Cuda {
+                return both(backend).await;
+            }
+            let mut p = inventory(backend, &["Intel(R) Iris(R) Xe Graphics", "NVIDIA RTX"]);
+            p.devices[0].kind = "igpu".into();
+            p.devices[0].pci_bus_id = Some("0000:00:02.0".into());
+            Ok(p)
+        }
+
+        let default = Runtime::select(Mode::Vulkan, None, hybrid).await?;
+        assert_eq!(default.device.index, 1);
+        for selector in ["Iris", "Vulkan0", "0000:00:02.0"] {
+            let selected = Runtime::select(Mode::Vulkan, Some(selector), hybrid).await?;
+            assert_eq!(selected.device.index, 0);
+        }
+        let selected = Runtime::select(Mode::Gpu, Some("Iris"), hybrid).await?;
+        assert_eq!(selected.backend, Backend::Vulkan);
+        assert_eq!(selected.device.kind, "igpu");
+        assert!(
+            Runtime::select(Mode::Vulkan, Some("Vulkan"), hybrid)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn integrated_gpu_alone_is_eligible_for_vulkan_and_gpu_fallback() -> Result<()> {
+        for mode in [Mode::Vulkan, Mode::Gpu, Mode::Auto] {
+            let runtime = Runtime::select(mode, None, async |backend| {
+                ensure!(backend == Backend::Vulkan, "no CUDA worker");
+                let mut p = inventory(backend, &["Intel Iris Xe", "CPU"]);
+                p.devices[0].kind = "igpu".into();
+                p.devices[1].backend = "cpu".into();
+                p.devices[1].kind = "cpu".into();
+                Ok(p)
+            })
+            .await?;
+            assert_eq!(runtime.backend, Backend::Vulkan);
+            assert_eq!(runtime.device.kind, "igpu");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicitly_named_vulkan_devices_must_belong_to_the_vulkan_backend() -> Result<()> {
+        async fn software(backend: Backend) -> Result<Probe> {
+            ensure!(backend == Backend::Vulkan, "no CUDA worker");
+            let mut p = inventory(backend, &["llvmpipe", "CPU"]);
+            p.devices[1].backend = "cpu".into();
+            p.devices[1].kind = "cpu".into();
+            Ok(p)
+        }
+        assert!(Runtime::select(Mode::Vulkan, None, software).await.is_err());
+        assert!(
+            Runtime::select(Mode::Gpu, Some("llvmpipe"), software)
+                .await
+                .is_err()
+        );
+        assert!(
+            Runtime::select(Mode::Vulkan, Some("CPU"), software)
+                .await
+                .is_err()
+        );
+        let selected = Runtime::select(Mode::Vulkan, Some("llvmpipe"), software).await?;
+        assert_eq!(selected.device.index, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ambiguity_is_an_error_even_when_vulkan_has_one_device() {
         let error = Runtime::select(Mode::Auto, Some("RTX"), async |b| match b {
             Backend::Cpu => unreachable!(),
@@ -496,19 +575,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_physical_gpus_of_the_requested_backend_are_eligible() {
+    fn automatic_discovery_only_uses_hardware_on_the_requested_backend() {
         let mut gpu = inventory(Backend::Vulkan, &["NVIDIA RTX"])
             .devices
             .pop()
             .unwrap();
-        assert!(gpu.usable(Backend::Vulkan));
-        assert!(!gpu.usable(Backend::Cuda));
+        assert!(gpu.usable(Backend::Vulkan, false));
+        assert!(!gpu.usable(Backend::Cuda, false));
         gpu.kind = "cpu".into();
-        assert!(!gpu.usable(Backend::Vulkan));
+        assert!(!gpu.usable(Backend::Vulkan, false));
         gpu.kind = "gpu".into();
         for sw in ["llvmpipe (LLVM)", "lavapipe", "Google SwiftShader"] {
             gpu.description = sw.into();
-            assert!(!gpu.usable(Backend::Vulkan));
+            assert!(!gpu.usable(Backend::Vulkan, false));
         }
     }
 }

@@ -113,9 +113,19 @@ kirika speak --http --voice jm_kumo 'おはようございます。'
 
 ## Choose the GPU
 
-For a **4 GB laptop GPU**, choose Kokoro. The Higgs Q8 file alone is 4.75 GiB. In earlier tests on an RTX 3060, whole-board usage rose by 5.42 GiB on CUDA and 5.07 GiB on Vulkan. The [audio.cpp Q8 report](https://github.com/0xShug0/audio.cpp/blob/main/docs/reports/gguf_q8_performance.md) reports a 5.9 GiB peak for Higgs.
+For a **4 GB laptop GPU**, use `kirika setup --model-family kokoro --backend gpu` to run Kokoro on the GPU. The Higgs Q8 file alone is 4.75 GiB. In earlier tests on an RTX 3060, whole-board usage rose by 5.42 GiB on CUDA and 5.07 GiB on Vulkan. The [audio.cpp Q8 report](https://github.com/0xShug0/audio.cpp/blob/main/docs/reports/gguf_q8_performance.md) reports a 5.9 GiB peak for Higgs.
 
-Automatic GPU discovery prefers CUDA on NVIDIA hardware and tries Vulkan if CUDA is unavailable. Other supported GPUs use Vulkan. Explicit `cuda` and `vulkan` modes fail if the requested backend is unavailable. Software renderers are excluded. Once model loading starts, any error is returned directly.
+For NVIDIA, check that `nvidia-smi -L` lists your GPU. Managed setup uses this check to decide whether to download the CUDA worker in automatic GPU mode. It installs the CUDA 12.8 runtime and NCCL privately, so you only need the NVIDIA driver and utilities for CUDA inference. Vulkan needs the system Vulkan loader and a compatible driver.
+
+Kirika asks audio.cpp to list devices for each backend. Automatic GPU discovery prefers CUDA on NVIDIA hardware and tries Vulkan if CUDA is unavailable. Explicit `cuda` and `vulkan` modes fail if the requested backend is unavailable. Once model loading starts, any error is returned directly.
+
+Vulkan supports integrated and discrete GPUs. Without a selector, Kirika prefers a discrete GPU when both are present. To use an integrated GPU, select it by name or PCI address. For example, on a laptop with Intel Iris Xe graphics, run
+
+```sh
+kirika setup --model-family kokoro --backend vulkan --device Iris
+```
+
+Setup excludes shared system memory from its dedicated VRAM estimate. With `--backend vulkan --device NAME`, you can select any device the worker lists for Vulkan, including a software renderer. Automatic discovery skips software renderers.
 
 Use `--device` with a unique description substring, worker device name or PCI address. Prefer a PCI address such as `0000:01:00.0` to identify the same card across workers with different indexes. Multiple matching devices cause an error. Use `--device auto` to clear a selector. Selecting CPU also clears a saved GPU selector. You cannot specify CPU with a GPU device.
 
@@ -231,6 +241,8 @@ systemctl --user disable --now kirika.service
 ```
 
 ## Maintenance and removal
+
+After rebuilding Kirika, stop any manually started server and run `./target/release/kirika setup --yes` for your existing installation. Setup upgrades managed workers for the selected backend to [audio.cpp 0.9.9](https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.9) and reuses your model. If you supplied `--engine`, update that worker yourself.
 
 ```sh
 kirika repair

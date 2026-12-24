@@ -2,7 +2,7 @@
 
 For built-in Kokoro voices and speech settings, see [voices and delivery](notifications.md#voices-and-delivery).
 
-**Higgs and Qwen3-TTS Base** use the same recordings for zero-shot voice cloning. If you already imported a Higgs voice, you can [use it with Qwen](#use-a-reference-with-qwen3-tts) immediately. Kirika configures [audio.cpp voice presets](https://github.com/0xShug0/audio.cpp/blob/v0.9.8-mr3-acemusic/app/server/README.md#voices) at startup. Switching references between notifications reuses the worker and model weights.
+**Higgs and Qwen3-TTS Base** use the same recordings for zero-shot voice cloning. If you already imported a Higgs voice, you can [use it with Qwen](#use-a-reference-with-qwen3-tts) immediately. Kirika configures [audio.cpp voice presets](https://github.com/0xShug0/audio.cpp/blob/v0.9.9/app/server/README.md#voices) at startup. Switching references between notifications reuses the worker and model weights.
 
 Higgs can also create a synthetic reference and use separate recordings for emotions. Qwen uses the base recording and transcript. For a Qwen model that can speak without the original recordings, [fit and export a speaker](#train-and-export-a-qwen-speaker).
 
@@ -129,7 +129,7 @@ Choose a method for the same imported dataset. Use the same method for training 
 
 1. Import a single speaker with `--keep-dataset` and review the clips. Each row of `dataset/train.jsonl` names a numbered WAV in that directory, its transcript and the shared `../reference.wav`. Remove rows for unwanted clips and correct transcription errors. Full training uses those words as inputs. The original reference pair remains available to both Higgs and Qwen Base.
 2. Obtain the original [0.6B Base snapshot](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/tree/5d83992436eae1d760afd27aff78a71d676296fc) once. Training reads BF16 safetensors, tokenizer files and configuration. The inference GGUF alone is insufficient. Allow about 2.5 GB for the snapshot, then about 2.5 GB for each checkpoint and 1.7 GB for each Q8 export, plus recordings and temporary space.
-3. Use the managed CPU installation above for the converter, or provide a trusted [audio.cpp converter](https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.8-mr3-acemusic) with `--converter /path/to/audiocpp_gguf`. Keep the matching model specs and shared libraries beside it. Kirika also checks for `audiocpp_gguf` on `PATH`.
+3. Use the managed CPU installation above for the converter, or provide a trusted [audio.cpp converter](https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.9) with `--converter /path/to/audiocpp_gguf`. Keep the matching model specs and shared libraries beside it. Kirika also checks for `audiocpp_gguf` on `PATH`.
 
 For example, with Git LFS installed, download the tested revision into a new directory.
 

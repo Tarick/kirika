@@ -314,6 +314,27 @@ impl Manifest {
         Ok(dir)
     }
 
+    // Legacy partials have no archive digest. Recognize them for cleanup, but
+    // only resume a transfer whose name includes the expected SHA-256.
+    pub fn worker_archive_key<'a>(&self, path: &'a Path) -> Option<&'a str> {
+        if path.parent()? != self.paths.cache.join("downloads") {
+            return None;
+        }
+        let suffix = path
+            .file_name()?
+            .to_str()?
+            .strip_prefix(&self.installation_id)?
+            .strip_prefix('-')?
+            .strip_suffix(".part")?;
+        let key = match suffix.split_once('-') {
+            Some((key, sha)) if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                key
+            }
+            _ => suffix,
+        };
+        matches!(key, "cuda" | "cudart" | "vulkan" | "nccl").then_some(key)
+    }
+
     fn allowed(&self, path: &Path, kind: Kind) -> Result<bool> {
         if paths::absolute(path)? != path {
             return Ok(false);
@@ -337,14 +358,11 @@ impl Manifest {
                         == self
                             .models_dir
                             .join(format!(".kirika-{}-qwen.part", self.installation_id))
-                    || ["cuda", "cudart", "nccl", "vulkan", "mecab"]
-                        .iter()
-                        .any(|key| {
-                            path == p
-                                .cache
-                                .join("downloads")
-                                .join(format!("{}-{key}.part", self.installation_id))
-                        })
+                    || self.worker_archive_key(path).is_some()
+                    || path
+                        == p.cache
+                            .join("downloads")
+                            .join(format!("{}-mecab.part", self.installation_id))
             }
             Kind::Binary => path == p.executable,
             Kind::Marker => p.home.is_some() && path == p.data.join("bin/.kirika-home"),

@@ -131,6 +131,10 @@ fn hardware(selector: Option<&str>) -> Option<Budget> {
 
 pub fn verified_budget(runtime: &Runtime) -> Option<Budget> {
     let card = &runtime.device;
+    // An integrated GPU's shared heap is not a dedicated VRAM budget.
+    if card.integrated() {
+        return None;
+    }
     let driver = card.pci_bus_id.as_deref().and_then(|id| hardware(Some(id)));
     let inventory = card.memory.as_ref().and_then(|m| {
         Some(Budget {
@@ -598,6 +602,19 @@ mod tests {
         assert_eq!(recommend(Mode::Auto, gpu), Family::Higgs);
         assert_eq!(recommend(Mode::Auto, None), Family::Kokoro);
         assert_eq!(recommend(Mode::Cpu, gpu), Family::Kokoro);
+    }
+
+    #[tokio::test]
+    async fn shared_vulkan_memory_does_not_qualify_as_dedicated_vram() -> Result<()> {
+        let mut runtime = crate::backend::tests::test_runtime().await;
+        runtime.backend = crate::backend::Backend::Vulkan;
+        runtime.device = serde_json::from_value(serde_json::json!({
+            "backend": "vulkan", "type": "igpu", "name": "Vulkan0", "index": 0,
+            "description": "NVIDIA integrated graphics",
+            "memory": {"total_bytes": 32_u64 << 30, "free_bytes": 16_u64 << 30}
+        }))?;
+        assert!(verified_budget(&runtime).is_none());
+        Ok(())
     }
 
     #[tokio::test]

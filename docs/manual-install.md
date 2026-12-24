@@ -4,7 +4,7 @@ For the usual desktop installation, use the [setup wizard](setup.md). This recip
 
 The tested setup uses Ubuntu 26.04 on x86-64, Rust 1.100, a C compiler, the NVIDIA driver, `nvidia-smi`, WirePlumber (`wpctl`), PipeWire tools (`pw-play`, `pw-record`, `pw-link`, `pw-profiler`), GNU coreutils, curl, tar and `dpkg-deb`. The HTTP examples also use `jq`. See [GPU selection and memory requirements](setup.md#choose-the-gpu) before downloading the model.
 
-If you already have a compatible [audio.cpp worker](https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.8-mr3-acemusic) and [Higgs Audio v3 TTS 4B Q8 GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/3992b70f14da9eea86d85097c0105619177096c2/Higgs-Audio-v3-TTS-4B-GGUF), substitute your paths below. This example uses one CUDA worker. For Vulkan, use `--vulkan-engine` with the Vulkan executable.
+If you already have a compatible [audio.cpp worker](https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.9) and [Higgs Audio v3 TTS 4B Q8 GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/3992b70f14da9eea86d85097c0105619177096c2/Higgs-Audio-v3-TTS-4B-GGUF), substitute your paths below. This example uses one CUDA worker. For Vulkan, use `--vulkan-engine` with the Vulkan executable.
 
 ```sh
 cargo build --release --locked
@@ -24,20 +24,20 @@ Run these commands from the project root. The portable Vulkan archive was used o
 set -e
 cargo build --release --locked
 mkdir -p .local/portable .local/models .local/cuda/lib
-tag=v0.9.8-mr3-acemusic
+tag=v0.9.9
 base="https://github.com/0xShug0/audio.cpp/releases/download/$tag/audio-$tag"
 archive=.local/portable/vulkan-portable.tar.gz
 curl -fL --retry 3 -o "$archive" "$base-bin-ubuntu-x64-vulkan-portable.tar.gz"
-echo "fb6d918539859dd72f61f8b1db73ba10cf171e75524cefb8a17863a35a75bf4d  $archive" | sha256sum --check
+echo "6c01ed5f6a6a6add1d15978ed91f4e229f0f10bbaa7f4a7eb1dd98f7ad8a4564  $archive" | sha256sum --check
 tar -xzf "$archive" -C .local/portable --wildcards ./audiocpp_server ./LICENSE ./model_specs/higgs_audio_tts.json './libggml*.so*'
 
 (
   cd .local/cuda
   curl -fL --retry 3 -o worker.tar.gz "$base-bin-ubuntu-x64-cuda12.8-colab.tar.gz"
-  echo '509b75baeb8473c02f117c2dcf58433f8c44f9097e16834b99bf6ca64fd9a7e7  worker.tar.gz' | sha256sum --check
+  echo '75d16b23bbfa6deca87ce5c9ca3933cf97831f0bbd7b6ea8738feb8b5e078312  worker.tar.gz' | sha256sum --check
   tar -xzf worker.tar.gz ./audiocpp_server ./LICENSE ./model_specs/higgs_audio_tts.json
   curl -fL --retry 3 -o runtime.tar.gz "$base-cudart-ubuntu-x64-cuda12.8.tar.gz"
-  echo 'ab412d36cfb21870f3876ae11942e634bc3e581dbfe68a2be08bd47528a58ad2  runtime.tar.gz' | sha256sum --check
+  echo 'b46bc4a875e74e773a216946a80b57f81c669a7181ec65975aae1d5671cbef41  runtime.tar.gz' | sha256sum --check
   tar -xzf runtime.tar.gz -C lib
   curl -fL --retry 3 -o nccl.deb 'https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnccl2_2.25.1-1+cuda12.8_amd64.deb'
   echo '6f5e4ae46de66133bc9699338b5a60871f3e42e0ad1601563a7612d96812eb3f  nccl.deb' | sha256sum --check

@@ -6,7 +6,8 @@ use crate::{
 };
 use std::os::unix::fs::MetadataExt;
 
-const AUDIO: &str = "https://github.com/0xShug0/audio.cpp/releases/download/v0.9.8-mr3-acemusic/audio-v0.9.8-mr3-acemusic";
+const AUDIO_TAG: &str = "v0.9.9";
+const WORKER_VERSION: &str = ".audio.cpp-version";
 const WEIGHTS: &str = "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/3992b70f14da9eea86d85097c0105619177096c2";
 
 fn space(dir: &Path, needed: u64) -> Result<()> {
@@ -107,8 +108,22 @@ fn download(m: &mut Manifest, path: &Path, url: &str, expected: &str, size: u64)
     Ok(())
 }
 
-// Publish only files extracted into our private staging directory. During
-// repair an existing file must match its receipt, even inside a managed tree.
+// Only replace worker files that still match their installation receipt.
+fn publish_file(m: &mut Manifest, source: &Path, target: &Path, kind: Kind) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    if absent(target)? {
+        renameat_with(CWD, source, CWD, target, RenameFlags::NOREPLACE)?;
+    } else {
+        m.may_replace(target, kind)?;
+        if kind != Kind::Worker {
+            return Ok(());
+        }
+        fs::rename(source, target)?;
+    }
+    m.record(target, kind)?;
+    m.save()
+}
+
 fn publish(m: &mut Manifest, stage: &Path, dest: &Path, kind: Kind) -> Result<()> {
     m.mkdir(dest)?;
     for file in fs::read_dir(stage)? {
@@ -116,13 +131,8 @@ fn publish(m: &mut Manifest, stage: &Path, dest: &Path, kind: Kind) -> Result<()
         let target = dest.join(file.file_name());
         if file.file_type()?.is_dir() {
             publish(m, &file.path(), &target, kind)?;
-        } else if absent(&target)? {
-            use rustix::fs::{CWD, RenameFlags, renameat_with};
-            renameat_with(CWD, file.path(), CWD, &target, RenameFlags::NOREPLACE)?;
-            m.record(&target, kind)?;
-            m.save()?;
         } else {
-            m.may_replace(&target, kind)?;
+            publish_file(m, &file.path(), &target, kind)?;
         }
     }
     Ok(())
@@ -153,6 +163,63 @@ fn unpack(archive: &Path, dir: &Path, files: &[&str]) -> Result<()> {
     )
 }
 
+fn worker_ready(m: &Manifest, dest: &Path, cuda: bool, qwen: bool) -> Result<bool> {
+    let version = dest.join(WORKER_VERSION);
+    Ok(ready(m, dest, "audiocpp_server", Kind::Worker)?
+        && m.files.contains_key(&version)
+        && fs::read_to_string(version)? == AUDIO_TAG
+        && m.files
+            .contains_key(&dest.join("model_specs/higgs_audio_tts.json"))
+        && m.files
+            .contains_key(&dest.join("model_specs/kokoro_tts.json"))
+        && (!qwen
+            || (m
+                .files
+                .contains_key(&dest.join("model_specs/qwen3_tts.json"))
+                && (cuda || m.files.contains_key(&dest.join("audiocpp_gguf"))))))
+}
+
+fn publish_worker(
+    m: &mut Manifest,
+    stage: &Path,
+    dest: &Path,
+    archives: Vec<PathBuf>,
+) -> Result<()> {
+    let version = dest.join(WORKER_VERSION);
+    m.may_replace(&version, Kind::Worker)?;
+    publish(m, stage, dest, Kind::Worker)?;
+    for archive in archives {
+        m.files[&archive].remove(&archive)?;
+        m.files.remove(&archive);
+    }
+    // An interrupted upgrade must not look current on the next setup run.
+    let marker = stage.join(WORKER_VERSION);
+    fs::write(&marker, AUDIO_TAG)?;
+    publish_file(m, &marker, &version, Kind::Worker)
+}
+
+fn worker_archive(m: &mut Manifest, key: &str, sum: &str) -> Result<PathBuf> {
+    let downloads = m.paths.cache.join("downloads");
+    let path = downloads.join(format!("{}-{key}-{sum}.part", m.installation_id));
+    // curl -C - must never append a new release to an older archive.
+    let stale: Vec<_> = m
+        .files
+        .iter()
+        .filter(|(p, e)| {
+            e.kind == Kind::Partial && **p != path && m.worker_archive_key(p) == Some(key)
+        })
+        .map(|(p, _)| p.clone())
+        .collect();
+    for old in stale {
+        if !absent(&old)? {
+            m.files[&old].remove(&old)?;
+        }
+        m.files.remove(&old);
+        m.save()?;
+    }
+    Ok(path)
+}
+
 fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
     ensure!(
         cfg!(all(target_arch = "x86_64", target_os = "linux")),
@@ -161,15 +228,11 @@ fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
     let name = if cuda { "cuda" } else { "vulkan" };
     let dest = m.paths.data.join("engines").join(name);
     let exe = dest.join("audiocpp_server");
-    if ready(m, &dest, "audiocpp_server", Kind::Worker)?
-        && m.files
-            .contains_key(&dest.join("model_specs/kokoro_tts.json"))
-        && (family != Family::Qwen
-            || (m
-                .files
-                .contains_key(&dest.join("model_specs/qwen3_tts.json"))
-                && (cuda || m.files.contains_key(&dest.join("audiocpp_gguf")))))
-    {
+    // Upgrade the converter too, even if the user has since switched models.
+    let qwen = family == Family::Qwen
+        || m.files
+            .contains_key(&dest.join("model_specs/qwen3_tts.json"));
+    if worker_ready(m, &dest, cuda, qwen)? {
         return Ok(exe);
     }
     let data = m.paths.data.clone();
@@ -187,36 +250,39 @@ fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
         space(&data, need)?;
         space(&downloads, archives_size)?;
     }
+    let audio = format!(
+        "https://github.com/0xShug0/audio.cpp/releases/download/{AUDIO_TAG}/audio-{AUDIO_TAG}"
+    );
     let mut archives = Vec::new();
     let mut fetch = |key: &str, url: String, sum: &str| -> Result<PathBuf> {
-        let file = downloads.join(format!("{}-{key}.part", m.installation_id));
+        let file = worker_archive(m, key, sum)?;
         download(m, &file, &url, sum, 0)?;
         archives.push(file.clone());
         Ok(file)
     };
-    eprintln!("Preparing {name} worker");
+    eprintln!("Preparing audio.cpp {AUDIO_TAG} {name} worker");
     let mut files = vec![
         "./audiocpp_server",
         "./LICENSE",
         "./model_specs/higgs_audio_tts.json",
         "./model_specs/kokoro_tts.json",
     ];
-    if family == Family::Qwen {
+    if qwen {
         files.push("./model_specs/qwen3_tts.json");
     }
     if cuda {
         let worker = fetch(
             "cuda",
-            format!("{AUDIO}-bin-ubuntu-x64-cuda12.8-colab.tar.gz"),
-            "509b75baeb8473c02f117c2dcf58433f8c44f9097e16834b99bf6ca64fd9a7e7",
+            format!("{audio}-bin-ubuntu-x64-cuda12.8-colab.tar.gz"),
+            "75d16b23bbfa6deca87ce5c9ca3933cf97831f0bbd7b6ea8738feb8b5e078312",
         )?;
         unpack(&worker, &stage, &files)?;
         let lib = stage.join("lib");
         fs::create_dir(&lib)?;
         let runtime = fetch(
             "cudart",
-            format!("{AUDIO}-cudart-ubuntu-x64-cuda12.8.tar.gz"),
-            "ab412d36cfb21870f3876ae11942e634bc3e581dbfe68a2be08bd47528a58ad2",
+            format!("{audio}-cudart-ubuntu-x64-cuda12.8.tar.gz"),
+            "b46bc4a875e74e773a216946a80b57f81c669a7181ec65975aae1d5671cbef41",
         )?;
         unpack(&runtime, &lib, &[])?;
         let pkg=fetch(
@@ -235,22 +301,17 @@ fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
     } else {
         let worker = fetch(
             "vulkan",
-            format!("{AUDIO}-bin-ubuntu-x64-vulkan-portable.tar.gz"),
-            "fb6d918539859dd72f61f8b1db73ba10cf171e75524cefb8a17863a35a75bf4d",
+            format!("{audio}-bin-ubuntu-x64-vulkan-portable.tar.gz"),
+            "6c01ed5f6a6a6add1d15978ed91f4e229f0f10bbaa7f4a7eb1dd98f7ad8a4564",
         )?;
-        if family == Family::Qwen {
+        if qwen {
             files.push("./audiocpp_gguf");
         }
         files.insert(0, "--wildcards");
         files.push("./libggml*.so*");
         unpack(&worker, &stage, &files)?;
     }
-    publish(m, &stage, &dest, Kind::Worker)?;
-    for archive in archives {
-        m.files[&archive].remove(&archive)?;
-        m.files.remove(&archive);
-    }
-    m.save()?;
+    publish_worker(m, &stage, &dest, archives)?;
     Ok(exe)
 }
 
@@ -573,4 +634,78 @@ pub fn initialize(m: &Manifest, cfg: &Config) -> Result<()> {
         }
     }
     checked(&mut init).context("initialize and validate local speech")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_worker_upgrade_refreshes_files_and_records_the_release_last() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths::at(Some(tmp.path().join("home")))?;
+        let mut m = Manifest::fresh(paths.clone())?;
+        m.mkdir(&paths.state)?;
+        let dest = paths.data.join("engines/vulkan");
+        let stage = tmp.path().join("stage");
+        m.mkdir(&dest.join("model_specs"))?;
+        fs::create_dir_all(stage.join("model_specs"))?;
+        let files = [
+            "audiocpp_server",
+            "audiocpp_gguf",
+            "model_specs/kokoro_tts.json",
+            "model_specs/higgs_audio_tts.json",
+            "model_specs/qwen3_tts.json",
+            "libggml.so",
+        ];
+        for file in files {
+            fs::write(dest.join(file), "old")?;
+            m.record(&dest.join(file), Kind::Worker)?;
+            fs::write(stage.join(file), "new")?;
+        }
+        assert!(!worker_ready(&m, &dest, false, true)?);
+        publish_worker(&mut m, &stage, &dest, vec![])?;
+        let mut m = Manifest::load(&paths)?;
+        assert!(worker_ready(&m, &dest, false, true)?);
+        for file in files {
+            assert_eq!(fs::read_to_string(dest.join(file))?, "new");
+        }
+
+        fs::write(dest.join(WORKER_VERSION), "older")?;
+        m.record(&dest.join(WORKER_VERSION), Kind::Worker)?;
+        assert!(!worker_ready(&m, &dest, false, true)?);
+        fs::write(dest.join("LICENSE"), "user file")?;
+        fs::write(stage.join("LICENSE"), "new")?;
+        assert!(publish_worker(&mut m, &stage, &dest, vec![]).is_err());
+        assert_eq!(fs::read_to_string(dest.join("LICENSE"))?, "user file");
+        assert!(!worker_ready(&m, &dest, false, true)?);
+        fs::write(dest.join("audiocpp_server"), "edited")?;
+        assert!(worker_ready(&m, &dest, false, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_download_resumes_only_the_same_archive() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths::at(Some(tmp.path().join("home")))?;
+        let mut m = Manifest::fresh(paths.clone())?;
+        m.mkdir(&paths.state)?;
+        let downloads = paths.cache.join("downloads");
+        m.mkdir(&downloads)?;
+        let legacy = downloads.join(format!("{}-cuda.part", m.installation_id));
+        fs::write(&legacy, "legacy")?;
+        m.record(&legacy, Kind::Partial)?;
+        let sum = "a".repeat(64);
+        let current = worker_archive(&mut m, "cuda", &sum)?;
+        assert!(!legacy.exists() && !current.exists());
+        fs::write(&current, "partial")?;
+        m.record(&current, Kind::Partial)?;
+        m.save()?;
+        let mut m = Manifest::load(&paths)?;
+        assert_eq!(worker_archive(&mut m, "cuda", &sum)?, current);
+        assert_eq!(fs::read_to_string(&current)?, "partial");
+        let next = worker_archive(&mut m, "cuda", &"b".repeat(64))?;
+        assert!(!current.exists() && !next.exists());
+        Ok(())
+    }
 }
