@@ -1,7 +1,27 @@
 //! Model identity is independent of the filename and execution backend.
+pub const QWEN_FILE: &str = "qwen3-tts-12hz-0.6b-base-q8_0.gguf";
 pub const HIGGS_FILE: &str = "higgs-audio-v3-tts-4b-q8_0.gguf";
 pub const MULTILINGUAL_FILE: &str = "kokoro-82m-multilingual-q8_0.gguf";
 pub const KOKORO_FILE: &str = "kokoro-82m-q8_0.gguf";
+
+// Also used by the client build when validating installation receipts.
+pub const CHECKPOINT_FILES: &[&str] = &[
+    "config.json",
+    "generation_config.json",
+    "preprocessor_config.json",
+    "model.safetensors",
+    "merges.txt",
+    "tokenizer_config.json",
+    "vocab.json",
+    "speech_tokenizer/config.json",
+    "speech_tokenizer/model.safetensors",
+    "speech_tokenizer/preprocessor_config.json",
+];
+
+pub fn dataset_clip(name: &str) -> bool {
+    name.strip_suffix(".wav")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
 
 // Both builds read installation records, including the saved model family.
 #[derive(
@@ -20,6 +40,9 @@ pub enum Family {
     #[default]
     Higgs,
     Kokoro,
+    #[serde(rename = "qwen3-tts")]
+    #[value(name = "qwen3-tts", alias = "qwen3-tts-0.6b")]
+    Qwen,
 }
 
 #[cfg(feature = "server")]
@@ -87,6 +110,17 @@ mod catalog {
                     description: "Higgs Audio v3 4B Q8 • reference voices and expressive speech",
                     license: "https://huggingface.co/bosonai/higgs-tts-3-4b/blob/main/LICENSE",
                 },
+                Self::Qwen => &Model {
+                    supports_cpu: true,
+                    id: "qwen3-tts",
+                    worker_family: "qwen3_tts",
+                    file: QWEN_FILE,
+                    directory: "Qwen3-TTS-12Hz-0.6B-Base-GGUF",
+                    sha256: "c7d0e6c9485a25ae1f6a4c0796f0023230a0051c44cbd2bd05d73770f2cce637",
+                    size: 1_991_217_728,
+                    description: "Qwen3-TTS 0.6B Base Q8 • requires an imported reference voice",
+                    license: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+                },
                 Self::Kokoro => &Model {
                     supports_cpu: true,
                     id: "kokoro",
@@ -122,7 +156,7 @@ mod catalog {
                 "invalid GGUF family field"
             );
             let len = u64::from_le_bytes(rest[4..12].try_into().unwrap());
-            for family in [Self::Higgs, Self::Kokoro] {
+            for family in [Self::Higgs, Self::Kokoro, Self::Qwen] {
                 let name = family.spec().worker_family;
                 if len == name.len() as u64 && rest[12..].starts_with(name.as_bytes()) {
                     return Ok(Some(family));
@@ -166,7 +200,7 @@ mod tests {
         bytes.extend(8u32.to_le_bytes());
         fs::write(&file, &bytes)?;
         assert!(Family::detect(&file).is_err());
-        for family in [Family::Higgs, Family::Kokoro] {
+        for family in [Family::Higgs, Family::Kokoro, Family::Qwen] {
             let mut tagged = bytes.clone();
             let name = family.spec().worker_family;
             tagged.extend((name.len() as u64).to_le_bytes());

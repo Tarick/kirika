@@ -80,7 +80,9 @@ impl Worker {
             "id":spec.id, "path":cfg.model, "family":spec.worker_family,
             "task":"tts", "mode":"streaming", "device":runtime.device.index,
         });
-        if cfg.model_family == Family::Higgs
+        if let Some(speaker) = &cfg.qwen_speaker {
+            model["default_voice_preset"] = json!({"voice_id":speaker.to_ascii_lowercase()});
+        } else if matches!(cfg.model_family, Family::Higgs | Family::Qwen)
             && let Some(voices) = voices
         {
             model["voice_presets"] = json!(voices.presets);
@@ -104,9 +106,9 @@ impl Worker {
             .stdout(Stdio::null())
             .spawn()
             .context("start audiocpp_server")?;
-        // Higgs on CPU can take longer than two minutes to create a reference.
+        // Reference-conditioned models can take minutes on a CPU.
         let speech_timeout = if runtime.backend == crate::backend::Backend::Cpu
-            && cfg.model_family == Family::Higgs
+            && cfg.model_family != Family::Kokoro
         {
             600
         } else {
@@ -170,13 +172,17 @@ impl Worker {
     pub async fn warmup(&self) -> Result<()> {
         let (text, message) = match self.family {
             Family::Higgs => ("Ready.", "warm up Higgs"),
+            Family::Qwen => (
+                "Ready.",
+                "warm up Qwen3-TTS (check the reference or packaged speaker)",
+            ),
             Family::Kokoro => (
                 crate::voices::sample(&self.kokoro_voice)?.1,
                 "warm up Kokoro (check the voice and required language data, including eSpeak NG)",
             ),
         };
         // Events::finish checks the generated PCM for a non-silent signal.
-        self.synthesize(text, None, 42, |_| Ok(()))
+        self.synthesize(text, None, Some("en"), 42, |_| Ok(()))
             .await
             .context(message)?;
         Ok(())
@@ -194,10 +200,10 @@ impl Worker {
                     Some(id)
                 }
                 Family::Higgs if code.starts_with("en-") => continue,
-                Family::Higgs => None,
+                Family::Higgs | Family::Qwen => None,
             };
             eprintln!("Testing speech for {code}");
-            self.synthesize(crate::language::sample(code)?, voice, 42, |_| Ok(()))
+            self.synthesize(crate::language::sample(code)?, voice, Some(code), 42, |_| Ok(()))
                 .await.with_context(|| format!("Speech test for {code} failed. Check the selected voice and its language resources."))?;
         }
         Ok(())
@@ -218,10 +224,11 @@ impl Worker {
         &self,
         text: &str,
         voice: Option<&str>,
+        language: Option<&str>,
         seed: u32,
         output: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<Clip> {
-        self.stream(text, voice, seed, output, None)
+        self.stream(text, voice, language, seed, output, None)
             .await?
             .context("missing speech")
     }
@@ -238,6 +245,7 @@ impl Worker {
         self.stream(
             text,
             self.diagnostic_voice(),
+            Some("en"),
             42,
             |_| Ok(()),
             Some(max_frames),
@@ -249,6 +257,7 @@ impl Worker {
         &self,
         text: &str,
         voice: Option<&str>,
+        language: Option<&str>,
         seed: u32,
         mut output: impl FnMut(&[u8]) -> Result<()>,
         limit: Option<usize>,
@@ -259,6 +268,17 @@ impl Worker {
         match self.family {
             Family::Higgs => {
                 body["options"] = json!({"seed":seed,"max_tokens":768,"stream_frames_per_event":8});
+                if let Some(name) = voice {
+                    body["voice"] = json!(name);
+                }
+            }
+            Family::Qwen => {
+                body["options"] = json!({"seed":seed});
+                if let Some(tag) = language {
+                    body["options"]["language"] = json!(
+                        crate::language::qwen_code(tag).context("unsupported Qwen language")?
+                    );
+                }
                 if let Some(name) = voice {
                     body["voice"] = json!(name);
                 }

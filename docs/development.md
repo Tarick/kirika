@@ -88,6 +88,21 @@ tools="${XDG_DATA_HOME:-$HOME/.local/share}/kirika/import"
 KIRIKA_TEST_IMPORT_DIR="$tools" cargo test --locked --test import -- --include-ignored
 ```
 
+### Qwen speaker training
+
+The [Qwen integration tests](../tests/qwen.rs) use synthetic recordings and an isolated library. Build the [optional Rust trainer](voices.md#full-supervised-fine-tuning) first. Set `LIBTORCH` to the LibTorch 2.9.0 directory. Allow about 5 GB of temporary storage and 24 GiB of available RAM for the full CPU test. Use the filter `trains_and_exports` for just the lighter embedding test.
+
+```sh
+cargo fmt --manifest-path trainer/Cargo.toml --check
+cargo clippy --release --locked --manifest-path trainer/Cargo.toml --all-targets -- -D warnings
+cargo test --release --locked --manifest-path trainer/Cargo.toml
+
+KIRIKA_TEST_QWEN_BASE="$PWD/Qwen3-TTS-12Hz-0.6B-Base" \
+KIRIKA_TEST_QWEN_TRAINER="$PWD/trainer/target/release/kirika-qwen-train" \
+KIRIKA_TEST_QWEN_CONVERTER="${XDG_DATA_HOME:-$HOME/.local/share}/kirika/engines/vulkan/audiocpp_gguf" \
+  cargo test --locked --test qwen -- --include-ignored --test-threads=1
+```
+
 ### Live speech and audio
 
 The live HTTP test requires the initialized Higgs `test` voice, GPU and a desktop PipeWire session. Stop any running server first. The test checks real English, Japanese and cached error playback on isolated ports.
@@ -123,7 +138,7 @@ In a second terminal in the project root, check readiness and send a notificatio
 
 ```sh
 ./target/release/kirika status
-./target/release/kirika list-voices
+./target/release/kirika voices list
 ./target/release/kirika speak --http --voice kirika --emotion elation --event-id demo-1 'All twelve tests passed.'
 ```
 
@@ -164,7 +179,7 @@ Stop the server before benchmarking. Run the benchmark with your saved voice and
 ./target/release/kirika bench --backend auto --pipewire --trials 30
 ```
 
-`bench` launches a fresh worker for each prompt. It runs the prompt once cold and then repeats it on the same worker. Higgs uses three prompts with the same reference. Kokoro uses one prompt matching the configured voice language. Without `--pipewire`, the benchmark only measures synthesis. With it, each trial also plays through a private link between two PipeWire streams. Both streams start disconnected from default hardware. The test uses neither the microphone nor speakers.
+`bench` launches a fresh worker for each prompt. It runs the prompt once cold and then repeats it on the same worker. Higgs and Qwen use three prompts with the same voice. Kokoro uses one prompt matching the configured voice language. Without `--pipewire`, the benchmark only measures synthesis. With it, each trial also plays through a private link between two PipeWire streams. Both streams start disconnected from default hardware. The test uses neither the microphone nor speakers.
 
 To run the benchmark with IP sockets disabled for Kirika and its children, use this one-shot user command. It leaves no installed service or startup entry.
 

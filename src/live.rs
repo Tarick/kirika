@@ -317,7 +317,7 @@ impl Live {
             let mut pending = Vec::new();
             let synthesis = Instant::now();
             let result = worker
-                .synthesize(&prompt, preset, 42, |bytes| {
+                .synthesize(&prompt, preset, speech.language.as_deref(), 42, |bytes| {
                     // Do not send empty/silent output to PipeWire. Once a playable
                     // buffer is available, inference and playback proceed together.
                     if playing.is_none() {

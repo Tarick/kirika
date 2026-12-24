@@ -2,7 +2,7 @@
 name = "kirika"
 version = "0.1.2"
 edition = "2024"
-description = "Local speech notifications and CPU/GPU benchmarks with Kokoro and Higgs"
+description = "Local speech notifications and CPU/GPU benchmarks with Kokoro, Higgs and Qwen3-TTS"
 publish = false
 
 [features]
@@ -10,7 +10,7 @@ default = ["server"]
 # The CLI and stdio MCP adapter are always available.
 server = [
     "dep:axum", "dep:base64", "dep:futures-util",
-    "dep:kaldi-fbank", "dep:ort", "dep:soxr-sys",
+    "dep:kaldi-fbank", "dep:ndarray", "dep:ort", "dep:realfft", "dep:soxr-sys",
     "dep:subtle", "dep:whatlang",
     "tokio/net", "tokio/sync",
 ]
@@ -40,6 +40,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 base64 = { version = "0.22", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 kaldi-fbank = { version = "0.3", optional = true }
+ndarray = { version = "0.17", optional = true }
+realfft = { version = "3", optional = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-23"], optional = true }
 soxr-sys = { version = "0.1.3", optional = true }
 subtle = { version = "2", optional = true }

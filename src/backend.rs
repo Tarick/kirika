@@ -236,7 +236,10 @@ impl Mode {
                 family.spec().id
             );
         }
-        if self == Self::Auto && family == crate::Family::Kokoro && device.is_none() {
+        if self == Self::Auto
+            && matches!(family, crate::Family::Kokoro | crate::Family::Qwen)
+            && device.is_none()
+        {
             return Ok(Self::Cpu);
         }
         Ok(self)

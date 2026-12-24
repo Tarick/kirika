@@ -129,7 +129,7 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
         if !home && e.kind != Kind::Model {
             continue;
         }
-        e.check(path)?;
+        let snapshot = e.maintenance_snapshot(path)?;
         let dest = match e.kind {
             Kind::Binary => n.executable.clone(),
             Kind::Partial => unreachable!(),
@@ -152,7 +152,7 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
         }
         size += path.symlink_metadata()?.len();
         changes.insert(path.clone(), dest.clone());
-        copies.push((path.clone(), dest));
+        copies.push((path.clone(), dest, snapshot));
     }
     let target = if home {
         new.paths.data.clone()
@@ -185,12 +185,15 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
     } else {
         None
     };
-    for (src, dest) in &copies {
+    for (src, dest, snapshot) in &copies {
         new.mkdir(dest.parent().unwrap())?;
-        copy(src, dest, &old.files[src])?;
-        let entry = new.files.remove(src).unwrap();
-        new.record(dest, entry.kind)?;
-        ensure!(new.files[dest].digest == entry.digest, "copy changed");
+        copy(src, dest, snapshot)?;
+        let original = new.files.remove(src).unwrap();
+        new.record(dest, original.kind)?;
+        let copied = new.files.get_mut(dest).unwrap();
+        ensure!(copied.digest == snapshot.digest, "copy changed");
+        // Keep the import digest so a later purge still protects edited transcripts.
+        copied.digest = original.digest;
     }
     if let Some(model) = &new.model
         && let Some(dest) = changes.get(model)
@@ -200,8 +203,8 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
     if home {
         rewrite(&mut new, &changes)?;
     }
-    for (src, _) in &copies {
-        old.files[src].check(src)?;
+    for (src, _, snapshot) in &copies {
+        snapshot.check(src)?;
     }
     if !home {
         rewrite(&mut new, &changes)?;
@@ -238,19 +241,19 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
             restart.cancel();
             integrations::ready(&new)?;
         }
+    }
+    for (src, _, snapshot) in copies {
+        snapshot.remove(&src)?;
+    }
+    if home {
         for (path, e) in &old.files {
-            if e.kind == Kind::Shortcut || changes.contains_key(path) {
+            if e.kind == Kind::Shortcut {
                 e.remove(path)?;
             }
         }
         integrations::shortcut(&mut new)?;
         old.files.clear();
         old.cleanup()?;
-    } else {
-        // Moving only weights leaves the executable and all launchers in place.
-        for (src, _) in copies {
-            old.files[&src].remove(&src)?;
-        }
     }
     drop(worker);
     restart.resume()?;
@@ -264,6 +267,52 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_move_preserves_edited_training_rows_and_their_purge_protection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = Paths::at(Some(tmp.path().join("app")))?;
+        let mut m = Manifest::fresh(p.clone())?;
+        m.portable = true;
+        let voices = p.data.join("voices");
+        for path in [&p.state, &voices, p.executable.parent().unwrap()] {
+            m.mkdir(path)?;
+        }
+        fs::copy("/bin/true", &p.executable)?;
+        m.record(&p.executable, Kind::Binary)?;
+        let staging = tempfile::tempdir_in(&voices)?;
+        let dataset = staging.path().join("dataset");
+        fs::create_dir(&dataset)?;
+        fs::write(dataset.join("train.jsonl"), "original rows")?;
+        fs::write(dataset.join("0001.wav"), b"recording")?;
+        manifest::publish_import(staging.path(), &voices.join("demo"), Some(&mut m))?;
+
+        let dir = voices.join("demo/dataset");
+        let rows = dir.join("train.jsonl");
+        let edited = r#"{"audio":"0001.wav","text":"Corrected","ref_audio":"../reference.wav"}"#;
+        let mut replacement = tempfile::NamedTempFile::new_in(&dir)?;
+        replacement.write_all(edited.as_bytes())?;
+        replacement.persist(&rows)?;
+        let dest = tmp.path().join("moved");
+        relocate(
+            &p,
+            &Options {
+                move_home: Some(dest.clone()),
+                yes: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(!rows.exists());
+        let moved = dest.join("voices/demo/dataset");
+        let rows = moved.join("train.jsonl");
+        let m = Manifest::load(&Paths::at(Some(dest))?)?;
+        assert_eq!(fs::read_to_string(&rows)?, edited);
+        m.files[&rows].maintenance_snapshot(&rows)?;
+        assert!(m.files[&rows].check(&rows).is_err());
+        let clip = moved.join("0001.wav");
+        m.files[&clip].check(&clip)?;
+        Ok(())
+    }
 
     #[test]
     fn busy_worker_preserves_agent_registration_and_destination() -> Result<()> {
@@ -289,10 +338,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn move_weights_checks_collision_and_keeps_other_files() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let p = Paths::at(Some(tmp.path().join("app")))?;
+    fn weight_move_fixture(root: &Path) -> Result<Paths> {
+        let p = Paths::at(Some(root.join("app")))?;
         let mut m = Manifest::fresh(p.clone())?;
         m.portable = true;
         let models = m.models_dir.clone();
@@ -312,28 +359,53 @@ mod tests {
         fs::write(&config, format!("model = {model:?}\n"))?;
         m.record(&config, Kind::Personal)?;
         m.save()?;
+        Ok(p)
+    }
+
+    #[test]
+    fn move_weights_rejects_collisions_without_changing_either_file() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = weight_move_fixture(tmp.path())?;
         let dest = tmp.path().join("shared");
         fs::create_dir(&dest)?;
-        fs::write(dest.join("other.gguf"), b"unrelated")?;
         fs::write(dest.join(HIGGS_FILE), b"existing")?;
         let options = Options {
             move_models: Some(dest.clone()),
             yes: true,
             ..Default::default()
         };
-        assert!(relocate(&p, &options).is_err());
+        let err = relocate(&p, &options).unwrap_err();
+        assert!(err.to_string().contains("destination exists"));
         assert_eq!(fs::read(dest.join(HIGGS_FILE))?, b"existing");
-        assert!(model.exists());
-        fs::remove_file(dest.join(HIGGS_FILE))?;
+        assert_eq!(
+            fs::read(p.data.join("models").join(HIGGS_FILE))?,
+            b"test weights"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn move_weights_keeps_other_files_and_updates_model_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = weight_move_fixture(tmp.path())?;
+        let models = p.data.join("models");
+        let dest = tmp.path().join("shared");
+        fs::create_dir(&dest)?;
+        fs::write(dest.join("other.gguf"), b"unrelated")?;
+        let options = Options {
+            move_models: Some(dest.clone()),
+            yes: true,
+            ..Default::default()
+        };
         relocate(&p, &options)?;
         let m = Manifest::load(&p)?;
         assert!(m.shared_model());
-        assert!(!model.exists() && !second.exists());
+        assert!(!models.join(HIGGS_FILE).exists() && !models.join(KOKORO_FILE).exists());
         assert_eq!(fs::read(dest.join(KOKORO_FILE))?, b"kokoro weights");
         assert_eq!(m.model, Some(dest.join(HIGGS_FILE)));
         assert_eq!(fs::read(dest.join(HIGGS_FILE))?, b"test weights");
         assert_eq!(fs::read(dest.join("other.gguf"))?, b"unrelated");
-        assert!(fs::read_to_string(config)?.contains("shared/"));
+        assert!(fs::read_to_string(p.config.join("config.toml"))?.contains("shared/"));
         Ok(())
     }
 }

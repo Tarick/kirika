@@ -113,6 +113,7 @@ fn import_real_media() -> Result<()> {
     )?;
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
     let rejected = import(root, "corrupt")
+        .arg("--keep-dataset")
         .env("REAL_FFMPEG", ffmpeg)
         .env("PATH", failed)
         .arg("--tools-dir")
@@ -145,6 +146,7 @@ fn import_real_media() -> Result<()> {
     assert_eq!(report["candidates"], 8);
     assert!(report.get("selected").is_none());
     let voice = library.join("demo");
+    assert!(!voice.join("dataset").exists());
     let wav = hound::WavReader::open(voice.join("reference.wav"))?;
     assert_eq!(wav.spec().sample_rate, 24000);
     assert_eq!(wav.spec().channels, 1);
@@ -201,10 +203,12 @@ fn import_real_media() -> Result<()> {
         .status()?;
     assert!(status.success());
     let result = Command::new(env!("CARGO_BIN_EXE_kirika"))
+        .env_remove("KIRIKA_HOME")
+        .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_DATA_HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("PATH", &bin)
-        .args(["import-voice", "--name", "second", "--source"])
+        .args(["voices", "import", "second", "--keep-dataset", "--source"])
         .arg(tracks)
         .args(["--audio-stream", "1", "--language", "en", "--tools-dir"])
         .arg(&native)
@@ -218,6 +222,25 @@ fn import_real_media() -> Result<()> {
     assert_eq!(second["audio_stream"], 1);
     assert_eq!(second["files"], 1);
     assert_eq!(second["candidates"], 2);
+    let dataset = library.join("second/dataset");
+    let rows = fs::read_to_string(dataset.join("train.jsonl"))?;
+    assert_eq!(rows.lines().count(), 2);
+    for (index, row) in rows.lines().enumerate() {
+        let row: Value = serde_json::from_str(row)?;
+        let file = format!("{:04}.wav", index + 1);
+        assert_eq!(row["audio"], file);
+        assert_eq!(row["ref_audio"], "../reference.wav");
+        assert!(
+            row["text"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("morning")
+        );
+        let audio = dataset.join(file);
+        assert_eq!(fs::metadata(&audio)?.permissions().mode() & 0o077, 0);
+        assert_eq!(hound::WavReader::open(audio)?.spec().sample_rate, 24000);
+    }
     assert_eq!(
         second["selected"][second["base"].as_str().unwrap()]["language"],
         "en"

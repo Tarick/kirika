@@ -158,11 +158,21 @@ async fn remote_cli_and_adapter_share_the_desktop_queue() -> Result<()> {
         let listed = kirika(&config)
             .env("KIRIKA_SERVER", &remote)
             .env("KIRIKA_TOKEN_FILE", &token)
-            .arg("list-voices")
+            .args(["voices", "list"])
             .output()
             .await?;
         assert!(listed.status.success());
         assert_eq!(serde_json::from_slice::<Value>(&listed.stdout)?, voices);
+        assert_eq!(std::str::from_utf8(&listed.stdout)?.lines().count(), 1);
+        let pretty = kirika(&config)
+            .env("KIRIKA_SERVER", &remote)
+            .env("KIRIKA_TOKEN_FILE", &token)
+            .args(["voices", "list", "--json"])
+            .output()
+            .await?;
+        assert!(pretty.status.success());
+        assert_eq!(serde_json::from_slice::<Value>(&pretty.stdout)?, voices);
+        assert!(std::str::from_utf8(&pretty.stdout)?.lines().count() > 1);
 
         let ready = kirika(&config)
             .args([

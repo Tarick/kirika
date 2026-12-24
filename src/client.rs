@@ -15,8 +15,9 @@ use reqwest::{StatusCode, Url, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    env, fs,
-    io::{ErrorKind, Write},
+    collections::BTreeMap,
+    env, fmt, fs,
+    io::{self, ErrorKind, IsTerminal, Write},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -512,6 +513,22 @@ impl Client {
         Ok((status, job))
     }
 
+    pub async fn list_voices(&self, json: bool) -> Result<()> {
+        if !json && !io::stdout().is_terminal() {
+            return self.print(RequestKind::Voices).await;
+        }
+        let (status, body) = self.request(RequestKind::Voices).await?;
+        if json || !status.is_success() {
+            println!("{body:#}");
+            ensure!(status.is_success(), "Kirika HTTP {status}");
+        } else {
+            let catalog: VoiceCatalog =
+                serde_json::from_value(body).context("invalid voice catalog from Kirika")?;
+            print!("{catalog}");
+        }
+        Ok(())
+    }
+
     // MCP reserves stdout for JSON-RPC. Only the CLI prints the HTTP response.
     pub async fn print(&self, command: RequestKind) -> Result<()> {
         let notify = matches!(command, RequestKind::Notify { .. });
@@ -519,6 +536,74 @@ impl Client {
         println!("{body}");
         ensure!(status.is_success(), "Kirika HTTP {status}");
         ensure!(!notify || body["error"].is_null(), "Kirika speech failed");
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct VoiceCatalog {
+    default_voice: String,
+    voices: Vec<String>,
+    #[serde(default)]
+    languages: BTreeMap<String, String>,
+    #[serde(default)]
+    language_voices: BTreeMap<String, String>,
+    #[serde(default)]
+    unavailable: BTreeMap<String, String>,
+}
+
+impl fmt::Display for VoiceCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Default voice: {}", self.default_voice.escape_debug())?;
+        let mut groups = BTreeMap::new();
+        for voice in &self.voices {
+            let language = self.languages.get(voice).map_or("", String::as_str);
+            let reason = self.unavailable.get(voice).map(String::as_str);
+            groups
+                .entry((language, reason))
+                .or_insert_with(Vec::new)
+                .push(voice);
+        }
+        for ((language, reason), voices) in groups {
+            let label = match language {
+                "en-us" => "English (US)",
+                "en-gb" => "English (UK)",
+                "es" => "Spanish",
+                "fr-fr" => "French",
+                "hi" => "Hindi",
+                "it" => "Italian",
+                "ja" => "Japanese",
+                "pt-br" => "Portuguese (Brazil)",
+                "zh" => "Mandarin",
+                "" => "Voices",
+                other => other,
+            };
+            write!(f, "\n{}", label.escape_debug())?;
+            if let Some(reason) = reason {
+                let detail = match reason {
+                    "missing_unidic" => "missing UniDic",
+                    "missing_mecab" => "missing MeCab",
+                    other => other,
+                };
+                write!(f, " (unavailable: {})", detail.escape_debug())?;
+            } else if let Some(default) = self.language_voices.get(language)
+                && default != &self.default_voice
+                && voices.contains(&default)
+            {
+                write!(f, " (default: {})", default.escape_debug())?;
+            }
+            let mut width = 0;
+            for voice in voices {
+                let name = voice.escape_debug().to_string();
+                if width == 0 || width + 2 + name.len() > 80 {
+                    writeln!(f)?;
+                    width = 0;
+                }
+                write!(f, "  {name}")?;
+                width += 2 + name.len();
+            }
+            writeln!(f)?;
+        }
         Ok(())
     }
 }
@@ -578,6 +663,37 @@ async fn play_stream(mut response: reqwest::Response) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_list_groups_presets_and_distinguishes_unavailable_voices() -> Result<()> {
+        let catalog: VoiceCatalog = serde_json::from_value(json!({
+            "default_voice": "af_heart",
+            "voices": ["af_heart", "bf_lily", "am_echo", "jf_alpha", "jm_kumo"],
+            "languages": {
+                "af_heart": "en-us", "bf_lily": "en-gb", "am_echo": "en-us",
+                "jf_alpha": "ja", "jm_kumo": "ja"
+            },
+            "language_voices": {"en-us": "af_heart", "en-gb": "bf_lily"},
+            "unavailable": {"jf_alpha": "missing_unidic", "jm_kumo": "missing_unidic"}
+        }))?;
+        let listing = catalog.to_string();
+        assert!(listing.starts_with("Default voice: af_heart\n"));
+        assert!(listing.contains("English (US)\n  af_heart  am_echo"));
+        assert!(listing.contains("English (UK) (default: bf_lily)"));
+        assert!(listing.contains("Japanese (unavailable: missing UniDic)\n  jf_alpha  jm_kumo"));
+        Ok(())
+    }
+
+    #[test]
+    fn voice_list_handles_plain_names_and_escapes_terminal_controls() -> Result<()> {
+        let catalog: VoiceCatalog = serde_json::from_value(json!({
+            "default_voice": "test", "voices": ["kirika", "test", "bad\u{1b}[31m"]
+        }))?;
+        let listing = catalog.to_string();
+        assert!(listing.contains("Voices\n  kirika  test"));
+        assert!(!listing.contains('\u{1b}'));
+        Ok(())
+    }
 
     #[test]
     fn hostnames_use_the_service_port_and_urls_keep_their_scheme() -> Result<()> {

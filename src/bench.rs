@@ -254,7 +254,7 @@ pub async fn run(cfg: &Config, runtime: &Runtime, opts: Options) -> Result<()> {
     let voices = crate::voices::Library::configured(cfg, false)?;
     let prompts = match cfg.model_family {
         crate::Family::Kokoro => vec![crate::voices::sample(&voices.default_voice)?],
-        crate::Family::Higgs => CASES.to_vec(),
+        crate::Family::Higgs | crate::Family::Qwen => CASES.to_vec(),
     };
     let dir = opts.out.unwrap_or_else(|| {
         crate::paths::home()
@@ -291,12 +291,18 @@ pub async fn run(cfg: &Config, runtime: &Runtime, opts: Options) -> Result<()> {
             let seed = 42 + i;
             let mut player = opts.pipewire.then(|| Player::new(Some(Instant::now())));
             let clip = worker
-                .synthesize(text, None, seed, |bytes| {
-                    if let Some(p) = &mut player {
-                        p.push(bytes)?;
-                    }
-                    Ok(())
-                })
+                .synthesize(
+                    text,
+                    None,
+                    (lang != "mixed").then_some(lang),
+                    seed,
+                    |bytes| {
+                        if let Some(p) = &mut player {
+                            p.push(bytes)?;
+                        }
+                        Ok(())
+                    },
+                )
                 .await
                 .with_context(|| format!("{lang} trial {i}"))?;
             let pipewire = match player {

@@ -67,7 +67,10 @@ fn identity(model: &Path, wav: Option<&Path>, transcript: &str) -> Result<String
 fn directory(cfg: &Config) -> Result<PathBuf> {
     let id = match cfg.model_family {
         crate::Family::Kokoro => identity(&cfg.model, None, &cfg.kokoro_voice)?,
-        crate::Family::Higgs => {
+        crate::Family::Qwen if let Some(speaker) = &cfg.qwen_speaker => {
+            identity(&cfg.model, None, speaker)?
+        }
+        crate::Family::Higgs | crate::Family::Qwen => {
             let reference = crate::voices::Reference::load(&cfg.voice_dir)?;
             identity(
                 &cfg.model,
@@ -129,7 +132,7 @@ async fn fixed(worker: &Worker, dir: &Path, name: &str, text: &str) -> Result<Ve
         return Ok(pcm);
     }
     let clip = worker
-        .synthesize(text, worker.diagnostic_voice(), 42, |_| Ok(()))
+        .synthesize(text, worker.diagnostic_voice(), Some("en"), 42, |_| Ok(()))
         .await?;
     store(dir, name, clip.pcm)
 }

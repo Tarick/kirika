@@ -107,6 +107,15 @@ async fn serve() -> Result<()> {
                 && model.get("voice_presets").is_none()
                 && model.get("default_voice_preset").is_none()
         );
+    } else if model["id"] == "qwen3-tts" {
+        ensure!(model["family"] == "qwen3_tts");
+        if let Some(default) = model["default_voice_preset"].as_str() {
+            let preset = &model["voice_presets"][default];
+            ensure!(preset["voice_ref"].is_string() && preset["reference_text"].is_string());
+        } else {
+            ensure!(model["default_voice_preset"]["voice_id"].is_string());
+            ensure!(model.get("voice_presets").is_none());
+        }
     } else if config.is_some() {
         ensure!(model["id"] == "higgs" && model["family"] == "higgs_audio_tts");
     }

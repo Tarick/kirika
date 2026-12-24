@@ -52,11 +52,9 @@ impl Failure {
             Self::MissingMecab => {
                 "Japanese needs MeCab. Run kirika setup --add-language ja on the server or install libmecab2."
             }
-            Self::UnsupportedLanguage => {
-                "Kokoro has no voice for this language. Choose a supported language or use Higgs."
-            }
+            Self::UnsupportedLanguage => "This model does not support the requested language.",
             Self::UnsupportedControl => {
-                "Kokoro does not support emotion, style, pitch, speed or sound effects in Kirika."
+                "This model does not support emotion, style, pitch, speed or sound effects in Kirika."
             }
             Self::UnknownVoice => "Choose a voice from the list of available voices.",
             Self::InvalidText => "Send non-empty plain text without model control tags.",

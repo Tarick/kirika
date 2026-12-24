@@ -660,7 +660,7 @@ async fn switch_families_and_keep_the_original_voice() -> Result<()> {
         info["backend"] == "cpu" && info["model_family"] == "kokoro",
         "{info}"
     );
-    let catalog = cli(root, &port, &["list-voices"]).await?;
+    let catalog = cli(root, &port, &["voices", "list"]).await?;
     ensure!(
         catalog["default_voice"] == "af_bella" && catalog["voices"].as_array().unwrap().len() == 54
     );
@@ -970,5 +970,112 @@ async fn invalid_credentials_prevent_launch_and_a_failed_start_can_be_retried() 
     adapter.call("list_voices", json!({}), false).await?;
     ensure!(configured(root).arg("shutdown").status().await?.success());
     adapter.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds Unix and loopback sockets"]
+async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let voices = root.join("data/kirika/voices");
+    fs::create_dir(voices.join("second"))?;
+    for file in ["reference.wav", "reference.txt"] {
+        fs::copy(
+            voices.join("test").join(file),
+            voices.join("second").join(file),
+        )?;
+    }
+    let model = root.join("base.gguf");
+    model_file(&model, "qwen3_tts")?;
+    let config = root.join("config/kirika/config.toml");
+    let original = fs::read(&config)?;
+    let init = |voice: &str| {
+        let mut cmd = configured(root);
+        cmd.args([
+            "init",
+            "--backend",
+            "cpu",
+            "--voice",
+            voice,
+            "--languages",
+            "en,ja",
+            "--model",
+        ])
+        .arg(&model);
+        cmd
+    };
+    ensure!(!init("missing").status().await?.success());
+    ensure!(!voices.join("missing").exists() && fs::read(&config)? == original);
+    ensure!(init("test").status().await?.success());
+    ensure!(
+        configured(root)
+            .args(["voices", "default", "second"])
+            .status()
+            .await?
+            .success()
+    );
+    let (server, port) = start(root, &[]).await?;
+    wait_ready(root, &port).await?;
+    let catalog = cli(root, &port, &["voices", "list", "--json"]).await?;
+    ensure!(
+        catalog["default_voice"] == "second"
+            && catalog["voices"] == serde_json::json!(["second", "test"])
+    );
+    for (code, ok) in [("ja-JP", true), ("uk", false)] {
+        let result = configured(root)
+            .args([
+                "speak",
+                "--http",
+                "--port",
+                &port,
+                "--voice",
+                "test",
+                "--language",
+                code,
+                "--output",
+            ])
+            .arg(root.join(format!("{code}.wav")))
+            .arg("完了です。")
+            .output()
+            .await?;
+        ensure!(
+            result.status.success() == ok,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    stop(server).await?;
+    let log = fs::read_to_string(root.join("requests.jsonl"))?;
+    let line = log
+        .lines()
+        .find(|s| s.contains("完了です。"))
+        .context("missing Qwen request")?;
+    let request: Value = serde_json::from_str(line)?;
+    ensure!(
+        request["model"] == "qwen3-tts"
+            && request["options"]["language"] == "ja"
+            && request["voice"] == "test"
+    );
+    ensure!(!line.contains("voice_ref") && log.matches("完了です。").count() == 1);
+
+    let custom = root.join("trained.gguf");
+    model_file(&custom, "qwen3_tts")?;
+    ensure!(
+        configured(root)
+            .args(["init", "--model"])
+            .arg(custom)
+            .args(["--speaker", "Sakura"])
+            .status()
+            .await?
+            .success()
+    );
+    let (server, port) = start(root, &[]).await?;
+    wait_ready(root, &port).await?;
+    let catalog = cli(root, &port, &["voices", "list"]).await?;
+    ensure!(catalog["voices"] == serde_json::json!(["Sakura"]));
+    stop(server).await?;
+    ensure!(voices.join("test/reference.wav").exists());
     Ok(())
 }

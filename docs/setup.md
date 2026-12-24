@@ -60,7 +60,9 @@ If you don't already initialize Zsh completion, follow that line with `autoload 
 
 ## Choose a model and hardware
 
-Choose the [languages](#choose-speech-languages) you want during setup. For languages supported by both models, fresh installations use the hardware recommendations below. Choose `model`, `hardware`, `languages` or `voices` to adjust the recommendation. Choose `detect` to clear previous choices and recompute both. Enter keeps the displayed choices. Setup tests speech silently before saving the configuration.
+Choose the [languages](#choose-speech-languages) you want during setup. For languages supported by Kokoro and Higgs, fresh installations use the hardware recommendations below. Choose `model`, `hardware`, `languages` or `voices` to adjust the recommendation. Choose `detect` to clear previous choices and recompute both. Enter keeps the displayed choices. Setup tests speech silently before saving the configuration.
+
+For **Qwen3-TTS 0.6B Base**, first [import a recording](voices.md#import-recordings) or reuse an existing Higgs voice. Select Qwen explicitly with `kirika setup --model-family qwen3-tts --backend cpu --voice assistant --languages en,ja`. The managed CPU installation includes the Q8 Base model (1.99 GB) and the [speaker export](voices.md#train-and-export-a-qwen-speaker) converter. The worker also needs memory for synthesis. Leave room for the operating system and other processes on a 4 GB machine.
 
 | Hardware | Default model | Default execution |
 | --- | --- | --- |
@@ -81,7 +83,7 @@ kirika setup --model-family auto --backend auto --device auto --yes
 
 - **CPU** uses system RAM. Kokoro uses the portable worker and needs eSpeak NG language data for English and several other languages. See the [audio.cpp language requirements](https://github.com/0xShug0/audio.cpp/blob/main/docs/models/kokoro_tts.md#runtime-resources). On an i5-10400F a short English notification took about 1.1 seconds with Kokoro. Explicit `--model-family higgs --backend cpu` works but needs several GiB of RAM and can take minutes to initialize. A two-second clip took about 24 seconds to generate on that CPU.
 - **GPU** requires a physical GPU. `gpu` tries CUDA and then Vulkan. Use `cuda` or `vulkan` to require one API. See [device selection](#choose-the-gpu) for multiple cards.
-- **Automatic** picks the model during setup. At runtime `--backend auto` uses the GPU for Higgs and the CPU for Kokoro unless a GPU device is selected. A startup failure never triggers a second model download. CPU and GPU are separate modes without partial offloading.
+- **Automatic** picks the model during setup. At runtime `--backend auto` uses the GPU for Higgs and the CPU for Kokoro and Qwen unless a GPU device is selected. A startup failure never triggers a second model download. CPU and GPU are separate modes without partial offloading.
 - **Switching** retains previous settings for omitted choices, including the model on older Higgs installations. Specify both flags to change both. Setup keeps previously downloaded models and Higgs recordings. For an external GGUF pass `--model /path/to/file.gguf` when switching back. Recent audio.cpp GGUFs identify their family. For ambiguous files supply `--model-family` as well.
 - **Verification** is available through `kirika paths --json`, `kirika doctor --local-only` and, while serving, `kirika status`. Live status includes `model_family`, `requested_backend`, `backend`, `device` and `default_voice`. Model selection lives on the server. HTTP and MCP clients use its active model.
 
@@ -97,6 +99,7 @@ To **add Japanese** to an existing installation, run `kirika setup --add-languag
 
 - **Kokoro Compact** (190 MB) supports US and British English (`en-US`, `en-GB`), Spanish (`es`), French (`fr`), Hindi (`hi`), Italian (`it`), Brazilian Portuguese (`pt-BR`) and Mandarin (`zh`). Install the eSpeak NG runtime and language data for English diagnostics and other languages. Ubuntu packages are `libespeak-ng1` and `espeak-ng-data`.
 - **Kokoro Multilingual** (933 MB) adds the UniDic dictionary for Japanese (`ja`). Setup selects this file when you request Japanese and keeps any existing compact file. If you supply `--model` yourself, use the [multilingual GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf/tree/main/Kokoro-82M-GGUF). On Linux x86-64, setup uses `dpkg-deb` to extract a private copy of MeCab when needed. You can also install `libmecab2` or set `AUDIOCPP_MECAB_LIBRARY` to the absolute library path.
+- **Qwen3-TTS** supports `en`, `ja`, `zh`, `ko`, `de`, `fr`, `ru`, `pt`, `es` and `it`. English-only and Japanese-only setup use the same multilingual weights. Use `speak --language ja` to specify the language for a particular notification.
 - **Higgs** detects languages directly. Setup also has test sentences for German (`de`), Korean (`ko`), Polish (`pl`), Russian (`ru`) and Ukrainian (`uk`). The [full language list](https://huggingface.co/bosonai/higgs-tts-3-4b#supported-languages) is broader.
 
 Kokoro chooses one voice per request. Kana identifies Japanese. For Han characters alone, Kirika favors Mandarin unless Japanese is the default or Japanese is selected without Mandarin. For Latin text, Kirika chooses among configured languages and falls back to the default for uncertain results. Use `--language` to resolve ambiguity. A voice supplied directly or through a profile takes precedence. After setup, start the server again to try these examples.
@@ -155,7 +158,7 @@ The installed executable discovers its custom home when invoked through a shortc
 
 | Default location | Contents |
 | --- | --- |
-| `~/.config/kirika/config.toml` | Worker and model paths, `model_family`, `backend`, device selection, Higgs `voice_dir`, `languages`, `kokoro_voice` and `kokoro_voices` |
+| `~/.config/kirika/config.toml` | Worker and model paths, `model_family`, `backend`, device selection, `voice_dir`, `qwen_speaker`, `languages`, `kokoro_voice` and `kokoro_voices` |
 | `~/.config/kirika/client.json` | Saved HTTP server address, private token file path and playback destination for the CLI and MCP |
 | `~/.config/kirika/token` | Private HTTP bearer token, mode `0600` |
 | `~/.local/share/kirika/voices/<name>/` | Matching `reference.wav` and `reference.txt` for each voice |
@@ -171,13 +174,13 @@ The corresponding XDG variables are `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CAC
 kirika doctor --remote-only --json
 kirika doctor --local-only
 kirika doctor --local-only --headless
-kirika inspect-voice assistant --json
-kirika inspect-voice assistant --preview --emotion happy
+kirika voices inspect assistant --json
+kirika voices preview assistant --emotion happy
 ```
 
 `doctor` checks the effective server address, credentials and playback readiness. The desktop build also checks local model, worker, voice library and audio setup. Use `--local-only` to check a desktop without a running service, `--headless` to skip the desktop sink check, or `--remote-only` to check the client route. Diagnostic failures produce a nonzero exit status.
 
-`inspect-voice` is a local desktop command. Omit the voice name to inspect the default. Its JSON includes reference details, transcripts and import metadata, which can contain private paths or speech. `--preview` plays an installed recording through PipeWire without synthesizing speech. Add `--emotion happy` or another installed expressive reference to preview that recording.
+`voices inspect` is a local desktop command. Omit the voice name to inspect the default. Its JSON includes reference details, transcripts and import metadata, which can contain private paths or speech. `voices preview` plays an installed recording through PipeWire without synthesizing speech. Add `--emotion happy` or another installed expressive reference to preview that recording.
 
 ## Service startup
 

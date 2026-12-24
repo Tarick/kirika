@@ -16,6 +16,20 @@ use std::{
 
 pub const EMOTIONS: &[&str] = &["happy", "angry", "sad", "surprised", "fearful", "disgusted"];
 
+pub fn installed(name: &str) -> Result<PathBuf> {
+    voice_name(name).map_err(anyhow::Error::msg)?;
+    let dir = xdg("XDG_DATA_HOME", ".local/share")?
+        .join("voices")
+        .join(name);
+    ensure!(
+        dir.symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_dir()),
+        "No installed voice named {name} at {}. Check the name or run kirika voices import",
+        dir.display()
+    );
+    Ok(dir)
+}
+
 #[derive(Serialize)]
 pub struct Reference {
     pub voice_ref: PathBuf,
@@ -166,7 +180,15 @@ impl VoiceList {
         {
             return Err(*reason);
         }
-        if self.family == Family::Kokoro
+        if self.family == Family::Qwen
+            && speech
+                .language
+                .as_deref()
+                .is_some_and(|tag| language::qwen_code(tag).is_none())
+        {
+            return Err(Failure::UnsupportedLanguage);
+        }
+        if self.family != Family::Higgs
             && (speech.emotion.is_some()
                 || speech.sfx.is_some()
                 || speech.style.is_some()
@@ -193,8 +215,18 @@ pub fn japanese_error(cfg: &Config) -> Result<Option<Failure>> {
 impl Library {
     pub fn configured(cfg: &Config, discover: bool) -> Result<Self> {
         match cfg.model_family {
-            Family::Higgs if discover => Self::discover(&cfg.voice_dir),
-            Family::Higgs => Self::single(&cfg.voice_dir),
+            Family::Qwen if let Some(speaker) = &cfg.qwen_speaker => Ok(Self {
+                family: Family::Qwen,
+                default_voice: speaker.clone(),
+                japanese_error: None,
+                language_voices: BTreeMap::new(),
+                presets: BTreeMap::new(),
+            }),
+            Family::Higgs | Family::Qwen if discover => {
+                let root = xdg("XDG_DATA_HOME", ".local/share")?.join("voices");
+                Self::load(&cfg.voice_dir, &root, cfg.model_family)
+            }
+            Family::Higgs | Family::Qwen => Self::single(&cfg.voice_dir, cfg.model_family),
             Family::Kokoro => {
                 let default_code = kokoro_language(&cfg.kokoro_voice)?;
                 let mut language_voices = BTreeMap::new();
@@ -214,7 +246,7 @@ impl Library {
         }
     }
 
-    pub fn single(dir: &Path) -> Result<Self> {
+    fn single(dir: &Path, family: Family) -> Result<Self> {
         // Older configurations can point to an arbitrary directory.
         let default_voice = dir
             .file_name()
@@ -223,7 +255,7 @@ impl Library {
             .unwrap_or_else(|| "default".into());
         let reference = Reference::load(dir).context("load default voice")?;
         Ok(Self {
-            family: Family::Higgs,
+            family,
             language_voices: BTreeMap::new(),
             japanese_error: None,
             presets: BTreeMap::from([(default_voice.clone(), reference)]),
@@ -231,14 +263,11 @@ impl Library {
         })
     }
 
-    pub fn discover(default: &Path) -> Result<Self> {
-        let root = xdg("XDG_DATA_HOME", ".local/share")?.join("voices");
-        Self::load(default, &root)
-    }
-
-    fn load(default: &Path, root: &Path) -> Result<Self> {
-        let mut library = Self::single(default)?;
-        Self::add_variants(&mut library.presets, &library.default_voice, default);
+    fn load(default: &Path, root: &Path, family: Family) -> Result<Self> {
+        let mut library = Self::single(default, family)?;
+        if family == Family::Higgs {
+            Self::add_variants(&mut library.presets, &library.default_voice, default);
+        }
         let entries = match fs::read_dir(root) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(library),
@@ -257,7 +286,9 @@ impl Library {
             }
             match Reference::load(&entry.path()) {
                 Ok(reference) => {
-                    Self::add_variants(&mut library.presets, &name, &entry.path());
+                    if family == Family::Higgs {
+                        Self::add_variants(&mut library.presets, &name, &entry.path());
+                    }
                     library.presets.insert(name, reference);
                 }
                 Err(err) => eprintln!("Skipping invalid voice {name}: {err}"),
@@ -287,6 +318,11 @@ impl Library {
     }
 
     pub fn preset<'a>(&'a self, speech: &'a Speech) -> Option<&'a str> {
+        if self.family == Family::Qwen && self.presets.is_empty() {
+            // CustomVoice always uses the configured native speaker, including
+            // when the caller explicitly names the public voice.
+            return None;
+        }
         let requested = speech.voice.as_deref();
         if let Some(label) = speech.reference_emotion() {
             let key = format!("{}:{label}", requested.unwrap_or(&self.default_voice));
@@ -322,12 +358,15 @@ impl Library {
             language_voices: BTreeMap::new(),
             unavailable: BTreeMap::new(),
             default_voice: self.default_voice.clone(),
-            voices: self
-                .presets
-                .keys()
-                .filter(|key| !key.contains(':'))
-                .cloned()
-                .collect(),
+            voices: if self.presets.is_empty() {
+                vec![self.default_voice.clone()]
+            } else {
+                self.presets
+                    .keys()
+                    .filter(|key| !key.contains(':'))
+                    .cloned()
+                    .collect()
+            },
         }
     }
 }
@@ -469,7 +508,7 @@ mod tests {
         for name in ["reference.wav", "reference.txt"] {
             symlink(default.join(name), indirect.join(name))?;
         }
-        let library = Library::load(&default, root)?;
+        let library = Library::load(&default, root, Family::Higgs)?;
         assert_eq!(
             json!(library.list()),
             json!({
@@ -483,7 +522,7 @@ mod tests {
                 "reference_text":"Private assistant-2 transcript."
             })
         );
-        assert!(Library::load(&broken, root).is_err());
+        assert!(Library::load(&broken, root, Family::Higgs).is_err());
         Ok(())
     }
 
@@ -492,7 +531,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let default = add(tmp.path(), "old profile")?;
         add(tmp.path(), "private")?;
-        let library = Library::load(&default, &tmp.path().join("voices"))?;
+        let library = Library::load(&default, &tmp.path().join("voices"), Family::Higgs)?;
         assert_eq!(
             json!(library.list()),
             json!({"voices":["default"],"default_voice":"default"})
@@ -518,7 +557,7 @@ mod tests {
         fs::create_dir(others.join("happy"))?;
         let legacy = add(root, "legacy")?;
         symlink(&variants, legacy.join("emotions"))?;
-        let library = Library::load(&default, root)?;
+        let library = Library::load(&default, root, Family::Higgs)?;
         assert_eq!(library.list().voices, ["legacy", "other", "test"]);
         assert_eq!(library.presets.len(), 3 + EMOTIONS.len() + 1);
         for (emotion, label) in [

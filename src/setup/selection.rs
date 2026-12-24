@@ -6,7 +6,7 @@ use crate::{
     backend::{Mode, Runtime},
     language, model,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use std::{fs, path::PathBuf, process::Command};
 
@@ -15,6 +15,8 @@ pub enum Choice {
     Auto,
     Higgs,
     Kokoro,
+    #[value(name = "qwen3-tts", alias = "qwen3-tts-0.6b")]
+    Qwen,
 }
 
 impl Choice {
@@ -23,6 +25,7 @@ impl Choice {
             Self::Auto => None,
             Self::Higgs => Some(Family::Higgs),
             Self::Kokoro => Some(Family::Kokoro),
+            Self::Qwen => Some(Family::Qwen),
         }
     }
 }
@@ -203,7 +206,9 @@ fn preview(
 
 async fn estimate(cfg: &Config, pinned: Option<Family>) -> Option<Budget> {
     if cfg.backend == Mode::Cpu
-        || (pinned == Some(Family::Kokoro) && cfg.device.is_none() && cfg.backend == Mode::Auto)
+        || (matches!(pinned, Some(Family::Kokoro | Family::Qwen))
+            && cfg.device.is_none()
+            && cfg.backend == Mode::Auto)
     {
         return None;
     }
@@ -276,6 +281,7 @@ fn recorded_family(m: &Manifest, choice: Option<Choice>) -> Result<Option<Family
         .or_else(|| match path.file_name()?.to_str()? {
             model::KOKORO_FILE | model::MULTILINGUAL_FILE => Some(Family::Kokoro),
             model::HIGGS_FILE => Some(Family::Higgs),
+            model::QWEN_FILE => Some(Family::Qwen),
             _ => None,
         })
         .or_else(|| choice.and_then(Choice::family));
@@ -292,6 +298,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
     let saved_family = saved.as_ref().map(|c| c.model_family);
     let mut cfg = saved.unwrap_or_else(|| Config {
         model_family: Family::Higgs,
+        qwen_speaker: None,
         kokoro_voice: crate::voices::kokoro_default(),
         languages: Vec::new(),
         kokoro_voices: Default::default(),
@@ -361,7 +368,10 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
         });
         cfg.model_family = family;
         let mut selected = external.clone().or_else(|| {
-            if new_directory || prior_family != Some(family) {
+            if new_directory
+                || prior_family != Some(family)
+                || (cfg.qwen_speaker.is_some() && o.voice.is_some())
+            {
                 return None;
             }
             if !cfg.model.as_os_str().is_empty() {
@@ -447,13 +457,13 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
                     if family == Family::Kokoro {
                         ask_voices(&mut cfg)?;
                     } else {
-                        eprintln!("Higgs uses your reference voice for all languages.");
+                        eprintln!("Use --voice to select an existing reference for all languages.");
                     }
                     continue;
                 }
                 "model" => {
                     choice = Some(
-                        Choice::from_str(&prompt("Model [auto/higgs/kokoro]")?, true)
+                        Choice::from_str(&prompt("Model [auto/higgs/kokoro/qwen3-tts]")?, true)
                             .map_err(anyhow::Error::msg)?,
                     );
                     continue;
@@ -484,6 +494,17 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
                 }
             }
         }
+        if family != Family::Qwen || selected.as_ref() != Some(&cfg.model) || o.voice.is_some() {
+            cfg.qwen_speaker = None;
+        }
+        if let Some(name) = &o.voice {
+            ensure!(family != Family::Kokoro, "use --language-voice for Kokoro");
+            cfg.select_voice(name, false)?;
+        }
+        if family == Family::Qwen && cfg.qwen_speaker.is_none() {
+            crate::voices::Reference::load(&cfg.voice_dir)
+                .context("Qwen3 Base needs a reference. Run kirika voices import NAME --source PATH, then setup --model-family qwen3-tts --voice NAME")?;
+        }
         cfg.check_languages()?;
         ensure!(
             family == Family::Kokoro || o.languages.language_voice.is_empty(),
@@ -509,7 +530,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
                 detected.is_some()
                     || choice.and_then(Choice::family).is_some()
                     || path == cfg.model,
-                "unrecognized GGUF metadata. Specify --model-family higgs or --model-family kokoro"
+                "unrecognized GGUF metadata. Specify --model-family higgs, kokoro or qwen3-tts"
             );
             family.check(path)?;
         }

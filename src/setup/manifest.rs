@@ -11,6 +11,8 @@ use std::{
     os::unix::fs::MetadataExt,
 };
 
+const MANIFEST_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -164,6 +166,18 @@ impl Entry {
         Ok(())
     }
 
+    // Editors may replace train.jsonl atomically. Accept the current regular
+    // file for repair and migration only. Purge still checks the import receipt.
+    pub fn maintenance_snapshot(&self, path: &Path) -> Result<Self> {
+        let current = Self::read(path, self.kind)?;
+        ensure!(
+            current == *self || (self.kind == Kind::Voice && path.ends_with("dataset/train.jsonl")),
+            "changed file {}",
+            path.display()
+        );
+        Ok(current)
+    }
+
     pub fn remove(&self, path: &Path) -> Result<()> {
         let parent = pinned(path)?;
         ensure!(
@@ -178,6 +192,38 @@ impl Entry {
 
 pub fn unit() -> Result<PathBuf> {
     Ok(paths::standard("XDG_CONFIG_HOME", ".config")?.join("systemd/user/kirika.service"))
+}
+
+fn voice_file(relative: &Path) -> bool {
+    if matches!(
+        relative.file_name().and_then(|n| n.to_str()),
+        Some("reference.wav" | "reference.txt" | "metadata.json")
+    ) {
+        return true;
+    }
+    let mut parts = relative.iter();
+    let Some(name) = parts.next().and_then(|v| v.to_str()) else {
+        return false;
+    };
+    if crate::speech::voice_name(name).is_err() {
+        return false;
+    }
+    let file = parts.as_path().to_str().unwrap_or_default();
+    if let Some(clip) = file.strip_prefix("dataset/") {
+        return clip == "train.jsonl" || crate::model::dataset_clip(clip);
+    }
+    let Some(file) = file
+        .strip_prefix("trained/qwen3-tts-0.6b/")
+        .or_else(|| file.strip_prefix("trained/qwen3-tts-0.6b-full/"))
+    else {
+        return false;
+    };
+    matches!(
+        file,
+        "manifest.json" | "model-q8_0.gguf" | "model-q4_k.gguf" | "model-f16.gguf"
+    ) || file
+        .strip_prefix("checkpoint/")
+        .is_some_and(|f| crate::model::CHECKPOINT_FILES.contains(&f))
 }
 
 impl Manifest {
@@ -224,7 +270,7 @@ impl Manifest {
             meta.is_file()
                 && meta.mode() & 0o077 == 0
                 && meta.uid() == rustix::process::geteuid().as_raw()
-                && meta.len() < 16_777_216,
+                && meta.len() < MANIFEST_SIZE_LIMIT,
             "unsafe installation record"
         );
         let mut m: Self = serde_json::from_reader(file).context("invalid installation record")?;
@@ -287,6 +333,10 @@ impl Manifest {
                             ".kirika-{}-multilingual.part",
                             self.installation_id
                         ))
+                    || path
+                        == self
+                            .models_dir
+                            .join(format!(".kirika-{}-qwen.part", self.installation_id))
                     || ["cuda", "cudart", "nccl", "vulkan", "mecab"]
                         .iter()
                         .any(|key| {
@@ -308,7 +358,7 @@ impl Manifest {
             Kind::Service => !self.portable && path == unit()?,
             Kind::Worker => path.starts_with(p.data.join("engines")),
             Kind::Import => path.starts_with(p.data.join("import")),
-            Kind::Model => [HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE]
+            Kind::Model => [HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE, QWEN_FILE]
                 .iter()
                 .any(|file| path == self.models_dir.join(file)),
             Kind::Cache => {
@@ -322,25 +372,28 @@ impl Manifest {
             Kind::Personal => ["token", crate::client::SETTINGS_FILE, "config.toml"]
                 .iter()
                 .any(|v| path == p.config.join(v)),
-            Kind::Voice => {
-                path.starts_with(p.data.join("voices"))
-                    && path.file_name().is_some_and(|n| {
-                        matches!(
-                            n.to_str(),
-                            Some("reference.wav" | "reference.txt" | "metadata.json")
-                        )
-                    })
-            }
+            Kind::Voice => path
+                .strip_prefix(p.data.join("voices"))
+                .is_ok_and(voice_file),
         })
     }
 
-    pub fn save(&mut self) -> Result<()> {
+    fn stage(&mut self) -> Result<tempfile::NamedTempFile> {
         self.checksum.clear();
         self.checksum = digest(&serde_json::to_vec(&self)?[..])?;
+        let contents = serde_json::to_vec_pretty(&self)?;
+        ensure!(
+            (contents.len() as u64) < MANIFEST_SIZE_LIMIT,
+            "installation record must be smaller than 16 MiB"
+        );
         let mut f = tempfile::NamedTempFile::new_in(&self.paths.state)?;
-        serde_json::to_writer_pretty(&mut f, &self)?;
+        f.write_all(&contents)?;
         f.as_file().sync_all()?;
-        f.persist(self.paths.manifest())?;
+        Ok(f)
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        self.stage()?.persist(self.paths.manifest())?;
         Ok(())
     }
 
@@ -398,23 +451,28 @@ impl Manifest {
     }
 
     pub fn record(&mut self, path: &Path, kind: Kind) -> Result<()> {
+        self.record_from(path, path, kind)
+    }
+
+    fn record_from(&mut self, source: &Path, path: &Path, kind: Kind) -> Result<()> {
         ensure!(
             self.allowed(path, kind)?,
             "unmanaged location {}",
             path.display()
         );
-        self.files.insert(path.into(), Entry::read(path, kind)?);
+        self.files.insert(path.into(), Entry::read(source, kind)?);
         Ok(())
     }
 
-    pub fn tree(&mut self, dir: &Path, kind: Kind) -> Result<()> {
-        self.directories.insert(dir.into());
-        for child in fs::read_dir(dir)? {
+    fn voice_tree(&mut self, source: &Path, dest: &Path) -> Result<()> {
+        self.directories.insert(dest.into());
+        for child in fs::read_dir(source)? {
             let child = child?;
+            let path = dest.join(child.file_name());
             if child.file_type()?.is_dir() {
-                self.tree(&child.path(), kind)?;
+                self.voice_tree(&child.path(), &path)?;
             } else {
-                self.record(&child.path(), kind)?;
+                self.record_from(&child.path(), &path, Kind::Voice)?;
             }
         }
         Ok(())
@@ -499,6 +557,35 @@ fn tracked_installation() -> Result<Option<(File, Manifest)>> {
     Ok(Some((guard, Manifest::load(&paths)?)))
 }
 
+#[cfg(feature = "server")]
+pub fn install_import(source: &Path, dest: &Path) -> Result<()> {
+    let mut tracked = tracked_installation()?;
+    publish_import(source, dest, tracked.as_mut().map(|(_, m)| m))
+}
+
+#[cfg(any(feature = "server", test))]
+pub(super) fn publish_import(
+    source: &Path,
+    dest: &Path,
+    manifest: Option<&mut Manifest>,
+) -> Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    // A same-directory rename preserves the staged files' identities. Check the
+    // complete receipt before making a potentially large dataset visible.
+    let pending = if let Some(m) = manifest {
+        m.voice_tree(source, dest)?;
+        Some((m.stage()?, m.paths.manifest()))
+    } else {
+        None
+    };
+    renameat_with(CWD, source, CWD, dest, RenameFlags::NOREPLACE).context("install voice")?;
+    if let Some((file, path)) = pending {
+        file.persist(path)
+            .context("voice installed but could not save installation record")?;
+    }
+    Ok(())
+}
+
 // Reset is explicit and also works for malformed or already missing settings.
 // Serialize the deletion with maintenance and allow a retry after a failed save.
 pub fn reset_client_settings(path: &Path) -> Result<()> {
@@ -526,8 +613,8 @@ pub fn written(path: &Path, kind: Kind, new: bool) {
         if !new && !m.files.contains_key(path) {
             return Ok(());
         }
-        if kind == Kind::Voice {
-            m.tree(path, kind)?
+        if kind == Kind::Voice && path.symlink_metadata()?.is_dir() {
+            m.voice_tree(path, path)?
         } else {
             m.record(path, kind)?
         }
@@ -538,5 +625,66 @@ pub fn written(path: &Path, kind: Kind, new: bool) {
             "Warning: could not update installation record for {}: {e:#}",
             path.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_receipt_keeps_the_previous_installation_readable() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths::at(Some(tmp.path().join("app")))?;
+        let mut m = Manifest::fresh(paths.clone())?;
+        m.mkdir(&paths.state)?;
+        m.save()?;
+        let previous = fs::read(paths.manifest())?;
+        // Reach the exact on-disk limit without creating thousands of WAVs.
+        m.version
+            .push_str(&"x".repeat(MANIFEST_SIZE_LIMIT as usize - previous.len()));
+        assert!(m.save().is_err());
+        // From just below the limit, even a single clip would overflow.
+        m.version.pop();
+        let root = paths.data.join("voices");
+        fs::create_dir(&root)?;
+        let staging = tempfile::tempdir_in(&root)?;
+        let dataset = staging.path().join("dataset");
+        fs::create_dir(&dataset)?;
+        fs::write(dataset.join("0001.wav"), b"recording")?;
+        let dest = root.join("demo");
+        let error = publish_import(staging.path(), &dest, Some(&mut m)).unwrap_err();
+        assert!(error.to_string().contains("16 MiB"));
+        assert!(!dest.exists());
+        assert!(dataset.join("0001.wav").exists());
+        assert_eq!(fs::read(paths.manifest())?, previous);
+        Manifest::load(&paths)?;
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_accepts_transcript_edits_but_rejects_replaced_clips_and_links() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("dataset");
+        fs::create_dir(&dir)?;
+        let rows = dir.join("train.jsonl");
+        let clip = dir.join("0001.wav");
+        fs::write(&rows, "original")?;
+        fs::write(&clip, "recording")?;
+        let original = Entry::read(&rows, Kind::Voice)?;
+        let recording = Entry::read(&clip, Kind::Voice)?;
+        fs::write(&rows, "corrected")?;
+        let snapshot = original.maintenance_snapshot(&rows)?;
+        assert!(original.check(&rows).is_err());
+        fs::write(&rows, "edited again")?;
+        assert!(snapshot.check(&rows).is_err());
+        assert!(snapshot.remove(&rows).is_err());
+        assert_eq!(fs::read_to_string(&rows)?, "edited again");
+        fs::write(&clip, "changed")?;
+        assert!(recording.maintenance_snapshot(&clip).is_err());
+        fs::rename(&rows, dir.join("backup"))?;
+        std::os::unix::fs::symlink(&clip, &rows)?;
+        assert!(original.maintenance_snapshot(&rows).is_err());
+        Ok(())
     }
 }

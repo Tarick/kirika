@@ -5,7 +5,6 @@ mod selection;
 use crate::{
     audio::RATE,
     private_dir, process,
-    speech::voice_name,
     voices::{EMOTIONS, Reference},
     xdg,
 };
@@ -27,9 +26,9 @@ const FRAME: usize = 768; // 32 ms at 24 kHz, or 512 samples at 16 kHz.
 
 #[derive(Args)]
 pub struct Options {
-    /// New voice name. Existing voices are never replaced.
-    #[arg(long, value_parser = voice_name)]
-    name: String,
+    /// Retain all accepted segments and transcripts for offline training.
+    #[arg(long)]
+    keep_dataset: bool,
     /// Local recording or directory to scan recursively. Repeat for more inputs.
     #[arg(long, required = true, value_name = "PATH")]
     source: Vec<PathBuf>,
@@ -107,6 +106,7 @@ async fn analyze_file(
     stream: u16,
     vad: &mut ort::session::Session,
     model: &mut model::SenseVoice,
+    mut dataset: Option<&mut SourceClips>,
 ) -> Result<Winners> {
     let mut decoder = process::child("ffmpeg")
         .args([
@@ -144,6 +144,9 @@ async fn analyze_file(
     let mut winners = Winners::default();
     let mut consider = |segment: selection::Segment| -> Result<()> {
         if let Some(clip) = segment.candidate(path, |pcm| model.analyze(pcm))? {
+            if let Some(dataset) = &mut dataset {
+                dataset.push(&clip)?;
+            }
             winners.consider(clip);
         }
         Ok(())
@@ -204,35 +207,76 @@ fn private_file(path: &Path) -> Result<fs::File> {
         .with_context(|| format!("create {}", path.display()))
 }
 
-fn write_pair(dir: &Path, clip: &Candidate) -> Result<()> {
-    private_dir(dir)?;
+// Stage each recording separately. FFmpeg can fail after delivering usable
+// audio, so publish its clips only once the entire recording has decoded.
+struct SourceClips {
+    dir: tempfile::TempDir,
+    texts: Vec<String>,
+}
+
+impl SourceClips {
+    fn new(parent: &Path) -> Result<Self> {
+        Ok(Self {
+            dir: tempfile::tempdir_in(parent)?,
+            texts: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, clip: &Candidate) -> Result<()> {
+        crate::validate_text(&clip.text)?;
+        write_wav(&self.dir.path().join(self.texts.len().to_string()), clip)?;
+        self.texts.push(clip.text.clone());
+        Ok(())
+    }
+
+    fn publish(self, dataset: &Path, manifest: &mut fs::File, offset: usize) -> Result<()> {
+        for (index, text) in self.texts.into_iter().enumerate() {
+            let audio = format!("{:04}.wav", offset + index + 1);
+            fs::rename(
+                self.dir.path().join(index.to_string()),
+                dataset.join(&audio),
+            )?;
+            writeln!(
+                manifest,
+                "{}",
+                json!({"audio":audio, "text":text, "ref_audio":"../reference.wav"})
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn write_wav(path: &Path, clip: &Candidate) -> Result<()> {
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: RATE,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut wav = hound::WavWriter::new(
-        BufWriter::new(private_file(&dir.join("reference.wav"))?),
-        spec,
-    )?;
+    let mut wav = hound::WavWriter::new(BufWriter::new(private_file(path)?), spec)?;
     for sample in &clip.pcm {
         wav.write_sample(*sample)?;
     }
     wav.finalize()?;
+    Ok(())
+}
+
+fn write_pair(dir: &Path, clip: &Candidate) -> Result<()> {
+    private_dir(dir)?;
+    write_wav(&dir.join("reference.wav"), clip)?;
     writeln!(private_file(&dir.join("reference.txt"))?, "{}", clip.text)?;
     Reference::load(dir).context("validate imported voice reference")?;
     Ok(())
 }
 
-pub async fn run(opts: Options) -> Result<()> {
+pub async fn run(name: String, opts: Options) -> Result<()> {
     let data = xdg("XDG_DATA_HOME", ".local/share")?;
     let root = data.join("voices");
-    let dest = root.join(&opts.name);
+    let dest = root.join(&name);
     ensure!(
         matches!(dest.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
         "refusing to overwrite voice {}",
-        opts.name
+        name
     );
     for source in &opts.source {
         let meta = source
@@ -265,23 +309,42 @@ pub async fn run(opts: Options) -> Result<()> {
         "No recordings found. Pass a media file or directory with --source."
     );
     let (mut vad, mut model) = model::load(&tools, &opts.language)?;
-    let mut best = Winners::default();
-    for (index, path) in paths.into_iter().enumerate() {
-        eprintln!("[{}/{files}] {path:?}", index + 1);
-        let result = analyze_file(&path, opts.audio_stream, &mut vad, &mut model)
-            .await
-            .with_context(|| format!("analyze {path:?}"))?;
-        if result.count == 0 {
-            skipped += 1;
-        }
-        best.merge(result);
-    }
-    let base = best.base().context("No usable speech. Check --audio-stream and supply clear, single-speaker recordings of at least 1 second.")?;
     let staging = tempfile::Builder::new()
         .prefix(".import-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&root)?;
     let dir = staging.path();
+    let dataset = dir.join("dataset");
+    let mut manifest = if opts.keep_dataset {
+        private_dir(&dataset)?;
+        Some(private_file(&dataset.join("train.jsonl"))?)
+    } else {
+        None
+    };
+    let mut best = Winners::default();
+    for (index, path) in paths.into_iter().enumerate() {
+        eprintln!("[{}/{files}] {path:?}", index + 1);
+        let mut clips = opts
+            .keep_dataset
+            .then(|| SourceClips::new(dir))
+            .transpose()?;
+        let result = analyze_file(
+            &path,
+            opts.audio_stream,
+            &mut vad,
+            &mut model,
+            clips.as_mut(),
+        )
+        .await
+        .with_context(|| format!("analyze {path:?}"))?;
+        if result.count == 0 {
+            skipped += 1;
+        } else if let (Some(clips), Some(file)) = (clips, &mut manifest) {
+            clips.publish(&dataset, file, best.count)?;
+        }
+        best.merge(result);
+    }
+    let base = best.base().context("No usable speech. Check --audio-stream and supply clear, single-speaker recordings of at least 1 second.")?;
     write_pair(dir, base)?;
     let mut variants = Vec::new();
     for &label in EMOTIONS {
@@ -299,6 +362,9 @@ pub async fn run(opts: Options) -> Result<()> {
     let mut report = json!({
         "files": files, "skipped": skipped, "candidates": best.count, "base": base.info.emotion
     });
+    if opts.keep_dataset {
+        report["dataset"] = "dataset/train.jsonl".into();
+    }
     let mut metadata = report.clone();
     metadata["audio_stream"] = opts.audio_stream.into();
     metadata["selected"] = serde_json::to_value(selected)?;
@@ -307,10 +373,9 @@ pub async fn run(opts: Options) -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&metadata)?
     )?;
-    report["voice"] = opts.name.into();
+    report["voice"] = name.into();
     report["variants"] = serde_json::to_value(variants)?;
-    fs::rename(dir, &dest).context("install voice")?;
-    crate::setup::written(&dest, crate::setup::Kind::Voice, true);
+    crate::setup::install_import(dir, &dest)?;
     println!("{report}");
     Ok(())
 }

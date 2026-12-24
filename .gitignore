@@ -1,4 +1,5 @@
 /target/
+/trainer/target/
 /.local/
 /runs/
 *.gguf

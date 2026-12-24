@@ -39,6 +39,8 @@ mod service;
 #[cfg(feature = "server")]
 mod stream;
 #[cfg(feature = "server")]
+mod training;
+#[cfg(feature = "server")]
 mod voices;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -102,6 +104,42 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum VoiceCommand {
+    /// List running server voices by language, or emit compact JSON when redirected.
+    List {
+        /// Print indented JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    #[cfg(feature = "server")]
+    /// Import one speaker from recordings. Stop serve first.
+    Import {
+        #[arg(value_parser = speech::voice_name)]
+        name: String,
+        #[command(flatten)]
+        options: import::Options,
+    },
+    #[cfg(feature = "server")]
+    /// Inspect a local voice and its references.
+    Inspect(doctor::Inspect),
+    #[cfg(feature = "server")]
+    /// Play a reference through PipeWire without synthesizing speech.
+    Preview(doctor::Preview),
+    #[cfg(feature = "server")]
+    /// Select an existing default voice. Stop serve first.
+    Default {
+        #[arg(value_parser = speech::voice_name)]
+        name: String,
+    },
+    #[cfg(feature = "server")]
+    /// Fit a speaker embedding or fine-tune Qwen3-TTS from a retained dataset.
+    Train(training::Train),
+    #[cfg(feature = "server")]
+    /// Convert a trained voice to an audio.cpp GGUF.
+    Export(training::Export),
+}
+
+#[derive(Subcommand)]
 enum Action {
     /// Install this binary, configure storage and prepare optional components.
     Setup(setup::Options),
@@ -124,7 +162,12 @@ enum Action {
     Init(Init),
     #[cfg(feature = "server")]
     /// Build a local voice from one speaker's recordings. Stop serve first.
-    ImportVoice(import::Options),
+    ImportVoice {
+        #[arg(long, value_parser = speech::voice_name)]
+        name: String,
+        #[command(flatten)]
+        options: import::Options,
+    },
     #[cfg(feature = "server")]
     /// Serve local speech over HTTP. Use --simulate for silent tests.
     Serve(service::Options),
@@ -139,8 +182,9 @@ enum Action {
     #[cfg(feature = "server")]
     /// Shut down the local HTTP service started on demand by MCP.
     Shutdown,
-    /// List the running server's voice names and default.
-    ListVoices,
+    /// List server voices or manage local voice recordings and training.
+    #[command(subcommand)]
+    Voices(VoiceCommand),
     /// Check local setup, credentials and server connectivity.
     Doctor(doctor::Options),
     #[cfg(feature = "server")]
@@ -221,7 +265,10 @@ struct Init {
     /// Path to the local audio.cpp TTS GGUF.
     #[arg(long)]
     model: Option<PathBuf>,
-    /// Select a Kokoro preset or a Higgs voice. Create a reference for a new Higgs voice.
+    /// Packaged speaker in a Qwen3 CustomVoice GGUF. Omit for Base cloning.
+    #[arg(long, requires="model", conflicts_with="voice", value_parser = speech::voice_name)]
+    speaker: Option<String>,
+    /// Select a Kokoro preset or a reference voice. Only Higgs creates new voices.
     #[arg(long, value_parser = speech::voice_name)]
     voice: Option<String>,
     #[arg(long, default_value_t = 42)]
@@ -233,6 +280,8 @@ struct Init {
 struct Config {
     #[serde(default)]
     model_family: Family,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qwen_speaker: Option<String>,
     #[serde(default = "voices::kokoro_default")]
     kokoro_voice: String,
     #[serde(default)]
@@ -274,6 +323,7 @@ impl Config {
             {
                 Self {
                     model_family: Family::Higgs,
+                    qwen_speaker: None,
                     kokoro_voice: voices::kokoro_default(),
                     languages: Vec::new(),
                     kokoro_voices: Default::default(),
@@ -324,25 +374,45 @@ impl Config {
                 );
                 cfg.model_family = family;
             }
+            if supplied {
+                cfg.qwen_speaker = init.speaker.clone();
+            }
             cfg.configure_languages(&init.languages)?;
             if let Some(voice) = &init.voice {
-                match cfg.model_family {
-                    Family::Higgs => {
-                        cfg.voice_dir = xdg("XDG_DATA_HOME", ".local/share")?
-                            .join("voices")
-                            .join(voice)
-                    }
-                    Family::Kokoro => {
-                        let code = voices::kokoro_language(voice)?;
-                        cfg.languages.retain(|lang| lang != code);
-                        cfg.languages.insert(0, code.into());
-                        cfg.kokoro_voices.insert(code.into(), voice.clone());
-                        cfg.kokoro_voice = voice.clone();
-                    }
-                }
+                cfg.select_voice(voice, true)?;
             }
+        } else if let Action::Voices(VoiceCommand::Default { name }) = &cli.command {
+            cfg.select_voice(name, false)?;
         }
         Ok(cfg)
+    }
+
+    fn select_voice(&mut self, voice: &str, create: bool) -> Result<()> {
+        match self.model_family {
+            Family::Qwen if self.qwen_speaker.is_some() => {
+                ensure!(
+                    self.qwen_speaker.as_deref() == Some(voice),
+                    "this Qwen checkpoint has a fixed speaker, use init --model to change it"
+                );
+            }
+            Family::Higgs if create => {
+                self.voice_dir = xdg("XDG_DATA_HOME", ".local/share")?
+                    .join("voices")
+                    .join(voice);
+            }
+            Family::Higgs | Family::Qwen => {
+                self.voice_dir = voices::installed(voice)?;
+                voices::Reference::load(&self.voice_dir)?;
+            }
+            Family::Kokoro => {
+                let code = voices::kokoro_language(voice)?;
+                self.languages.retain(|lang| lang != code);
+                self.languages.insert(0, code.into());
+                self.kokoro_voices.insert(code.into(), voice.into());
+                self.kokoro_voice = voice.into();
+            }
+        }
+        Ok(())
     }
 
     fn apply_backend(&mut self, mode: Option<Mode>, device: Option<&str>) -> Result<()> {
@@ -368,6 +438,12 @@ impl Config {
             self.model.is_file(),
             "missing model, use init --model <GGUF>"
         );
+        if let Some(name) = &self.qwen_speaker {
+            ensure!(
+                self.model_family == Family::Qwen && speech::voice_name(name).is_ok(),
+                "--speaker requires a Qwen3 CustomVoice model and a valid speaker name"
+            );
+        }
         self.model_family.check(&self.model)?;
         self.check_language_resources()?;
         ensure!(
@@ -378,7 +454,7 @@ impl Config {
     }
 
     async fn init_voice(&self, runtime: &Runtime, seed: u32) -> Result<()> {
-        if self.model_family == Family::Kokoro {
+        if self.model_family == Family::Kokoro || self.qwen_speaker.is_some() {
             return Ok(());
         }
         let dir = &self.voice_dir;
@@ -387,11 +463,17 @@ impl Config {
             eprintln!("Reusing {}", dir.display());
             return Ok(());
         }
+        ensure!(
+            self.model_family == Family::Higgs,
+            "Qwen3 Base needs a reference. Run kirika voices import NAME --source PATH, then init --voice NAME"
+        );
         let parent = dir.parent().context("missing voice parent")?;
         private_dir(parent)?;
         let staging = tempfile::tempdir_in(parent)?;
         let worker = Worker::start(self, runtime, None).await?;
-        let clip = worker.synthesize(SCRIPT, None, seed, |_| Ok(())).await?;
+        let clip = worker
+            .synthesize(SCRIPT, None, None, seed, |_| Ok(()))
+            .await?;
         worker.stop().await?;
         clip.save(&staging.path().join("reference.wav"))?;
         audio::validate_reference(&staging.path().join("reference.wav"))?;
@@ -433,7 +515,7 @@ async fn run(cli: Cli) -> Result<()> {
             | Action::Unmute
             | Action::Warmup
             | Action::Mcp(_)
-            | Action::ListVoices
+            | Action::Voices(VoiceCommand::List { .. })
             | Action::Status { .. }
             | Action::Speak { http: true, .. }
     ) {
@@ -469,7 +551,11 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Action::Doctor(ref opts) => doctor::run(opts, &cli).await,
         #[cfg(feature = "server")]
-        Action::InspectVoice(opts) => doctor::inspect(opts).await,
+        Action::InspectVoice(opts) | Action::Voices(VoiceCommand::Inspect(opts)) => {
+            doctor::inspect(opts).await
+        }
+        #[cfg(feature = "server")]
+        Action::Voices(VoiceCommand::Preview(opts)) => doctor::inspect(opts.into()).await,
         Action::Mcp(opts) => mcp::run(client()?, opts).await,
         #[cfg(feature = "server")]
         Action::Shutdown => {
@@ -488,7 +574,7 @@ async fn run(cli: Cli) -> Result<()> {
         Action::Mute { seconds } => client()?.print(RequestKind::Mute(seconds)).await,
         Action::Unmute => client()?.print(RequestKind::Unmute).await,
         Action::Warmup => client()?.print(RequestKind::Warmup).await,
-        Action::ListVoices => client()?.print(RequestKind::Voices).await,
+        Action::Voices(VoiceCommand::List { json }) => client()?.list_voices(json).await,
         Action::Status { id } => client()?.print(RequestKind::Status(id)).await,
         Action::Speak {
             #[cfg(feature = "server")]
@@ -543,12 +629,30 @@ async fn run_local(mut cli: Cli) -> Result<()> {
     if new_lock {
         setup::written(&dir.join("worker.lock"), setup::Kind::Lock, true);
     }
-    if let Action::ImportVoice(opts) = cli.command {
-        ensure!(
-            cli.backend.is_none() && cli.device.is_none(),
-            "import-voice runs on the CPU, omit --backend and --device"
-        );
-        return import::run(opts).await;
+    match cli.command {
+        Action::ImportVoice { name, options }
+        | Action::Voices(VoiceCommand::Import { name, options }) => {
+            ensure!(
+                cli.backend.is_none() && cli.device.is_none(),
+                "import-voice runs on the CPU, omit --backend and --device"
+            );
+            return import::run(name, options).await;
+        }
+        Action::Voices(VoiceCommand::Train(opts)) => {
+            ensure!(
+                cli.backend.is_none() && cli.device.is_none(),
+                "omit inference options for training, use --train-device with --method full"
+            );
+            return training::train(opts).await;
+        }
+        Action::Voices(VoiceCommand::Export(opts)) => {
+            ensure!(
+                cli.backend.is_none() && cli.device.is_none(),
+                "omit inference options for export"
+            );
+            return training::export(opts).await;
+        }
+        _ => {}
     }
     let config = dir.join("config.toml");
     if let Action::Serve(ref opts) = cli.command {
@@ -573,13 +677,18 @@ async fn run_local(mut cli: Cli) -> Result<()> {
     }
     let runtime = Runtime::resolve(&cfg).await?;
     match cli.command {
-        Action::Init(init) => {
+        action @ (Action::Init(_) | Action::Voices(VoiceCommand::Default { .. })) => {
             if runtime.backend == backend::Backend::Cpu && cfg.model_family == Family::Higgs {
                 eprintln!(
                     "Higgs on CPU can be slow. Initializing the voice and spoken error cache may take several minutes."
                 );
             }
-            cfg.init_voice(&runtime, init.seed).await?;
+            let check = if let Action::Init(init) = action {
+                cfg.init_voice(&runtime, init.seed).await?;
+                init.check_installation
+            } else {
+                None
+            };
             let voices = voices::Library::configured(&cfg, false)?;
             let worker = Worker::start(&cfg, &runtime, Some(&voices)).await?;
             worker.warmup().await?;
@@ -587,7 +696,7 @@ async fn run_local(mut cli: Cli) -> Result<()> {
             cache::Cache::prepare(&cfg, &worker).await?;
             worker.stop().await?;
             token::load_or_create(&dir)?;
-            if let Some(mode) = init.check_installation {
+            if let Some(mode) = check {
                 doctor::candidate(&cfg, mode == "headless").await?;
             }
             let tmp = tempfile::NamedTempFile::new_in(&dir)?;
@@ -619,16 +728,22 @@ async fn run_local(mut cli: Cli) -> Result<()> {
                 let mut player = wav.is_none().then(|| playback::Player::new(None));
                 let prompt = speech.prompt(part, index == 0);
                 let clip = worker
-                    .synthesize(&prompt, voices.preset(&speech), seed, |chunk| {
-                        let adjusted = audio::adjust(chunk, speech.volume);
-                        if let Some(p) = &mut player {
-                            p.push(&adjusted)?;
-                        }
-                        if let Some(w) = &mut wav {
-                            w.push(&adjusted)?;
-                        }
-                        Ok(())
-                    })
+                    .synthesize(
+                        &prompt,
+                        voices.preset(&speech),
+                        speech.language.as_deref(),
+                        seed,
+                        |chunk| {
+                            let adjusted = audio::adjust(chunk, speech.volume);
+                            if let Some(p) = &mut player {
+                                p.push(&adjusted)?;
+                            }
+                            if let Some(w) = &mut wav {
+                                w.push(&adjusted)?;
+                            }
+                            Ok(())
+                        },
+                    )
                     .await?;
                 if let Some(player) = player {
                     player.finish().await?;
@@ -676,6 +791,13 @@ async fn main() -> Result<()> {
     bail!("interrupted")
 }
 
+#[test]
+fn voice_listing_has_one_cli_spelling() {
+    assert!(Cli::try_parse_from(["kirika", "voices", "list", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["kirika", "list-voices"]).is_err());
+    assert!(Cli::try_parse_from(["kirika", "voice", "list"]).is_err());
+}
+
 #[cfg(all(test, not(feature = "server")))]
 #[test]
 fn client_only_commands() -> Result<()> {
@@ -694,6 +816,7 @@ fn client_only_commands() -> Result<()> {
     }
     for args in [
         &["init"][..],
+        &["voices", "train", "demo"],
         &["import-voice", "--name", "test", "--source", "."],
         &["serve"],
         &["bench"],
@@ -806,6 +929,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let cfg = Config {
             model_family: Family::Higgs,
+            qwen_speaker: None,
             kokoro_voice: voices::kokoro_default(),
             languages: Vec::new(),
             kokoro_voices: Default::default(),

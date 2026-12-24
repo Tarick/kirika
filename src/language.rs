@@ -47,6 +47,14 @@ pub fn canonical(tag: &str) -> Option<&'static str> {
         .find(|code| code.split('-').next() == Some(base))
 }
 
+// audio.cpp takes a base language code, while setup also stores regional tags.
+pub fn qwen_code(tag: &str) -> Option<&'static str> {
+    let base = tag.split('-').next()?;
+    ["zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es", "it"]
+        .into_iter()
+        .find(|code| code.eq_ignore_ascii_case(base))
+}
+
 pub fn presets(code: &str) -> Option<&'static str> {
     voices::KOKORO
         .iter()
@@ -159,6 +167,12 @@ impl Config {
         }
         for code in &self.languages {
             sample(code)?;
+            if self.model_family == Family::Qwen {
+                ensure!(
+                    qwen_code(code).is_some(),
+                    "Qwen3-TTS does not support {code}"
+                );
+            }
             if self.model_family == Family::Kokoro {
                 self.voice_for(code)?;
             }

@@ -332,13 +332,18 @@ async fn desktop(
                 Ok(format!("{} • {msg}", cfg.model_family.spec().id))
             });
             let voice = match cfg.model_family {
-                crate::Family::Higgs => inspect_reference(&cfg.voice_dir, false).map(|reference| {
-                    format!(
-                        "{:.2}s reference at {}",
-                        reference.seconds,
-                        cfg.voice_dir.display()
-                    )
-                }),
+                crate::Family::Qwen if let Some(speaker) = &cfg.qwen_speaker => {
+                    Ok(format!("Qwen3 packaged speaker {speaker}"))
+                }
+                crate::Family::Higgs | crate::Family::Qwen => {
+                    inspect_reference(&cfg.voice_dir, false).map(|reference| {
+                        format!(
+                            "{:.2}s reference at {}",
+                            reference.seconds,
+                            cfg.voice_dir.display()
+                        )
+                    })
+                }
                 crate::Family::Kokoro => crate::voices::kokoro_language(&cfg.kokoro_voice)
                     .map(|lang| format!("Built-in {} ({lang})", cfg.kokoro_voice)),
             };
@@ -450,6 +455,27 @@ pub struct Inspect {
 }
 
 #[cfg(feature = "server")]
+#[derive(Args)]
+pub struct Preview {
+    #[arg(value_parser = crate::speech::voice_name)]
+    name: Option<String>,
+    #[arg(long, value_parser = clap::builder::PossibleValuesParser::new(crate::voices::EMOTIONS.iter().copied()))]
+    emotion: Option<String>,
+}
+
+#[cfg(feature = "server")]
+impl From<Preview> for Inspect {
+    fn from(opts: Preview) -> Self {
+        Self {
+            name: opts.name,
+            emotion: opts.emotion,
+            preview: true,
+            json: false,
+        }
+    }
+}
+
+#[cfg(feature = "server")]
 mod files {
     use super::*;
     use crate::{audio, validate_text};
@@ -547,16 +573,7 @@ fn voice_directory(name: Option<&str>) -> Result<std::path::PathBuf> {
     use std::path::PathBuf;
 
     if let Some(name) = name {
-        let dir = xdg("XDG_DATA_HOME", ".local/share")?
-            .join("voices")
-            .join(name);
-        ensure!(
-            dir.symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_dir()),
-            "No installed voice named {name} at {}. Check the name or run kirika import-voice",
-            dir.display()
-        );
-        return Ok(dir);
+        return crate::voices::installed(name);
     }
     #[derive(serde::Deserialize)]
     struct DefaultVoice {
@@ -602,14 +619,35 @@ pub async fn inspect(opts: Inspect) -> Result<()> {
     use std::io::ErrorKind;
 
     let config = crate::xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml");
-    if let Ok(text) = files::read_text(&config, 64 * 1024)
-        && let Ok(cfg) = toml::from_str::<crate::Config>(&text)
+    let saved = files::read_text(&config, 64 * 1024)
+        .ok()
+        .and_then(|text| toml::from_str::<crate::Config>(&text).ok());
+    if let Some(cfg) = &saved
+        && let Some(speaker) = &cfg.qwen_speaker
+        && opts.name.as_ref().is_none_or(|n| n == speaker)
+        && !opts.preview
+    {
+        if opts.json {
+            println!(
+                "{}",
+                json!({"voice":speaker,"model_family":"qwen3-tts","packaged":true})
+            );
+        } else {
+            println!("Qwen3 packaged speaker {}", speaker.escape_debug());
+        }
+        return Ok(());
+    }
+    if let Some(cfg) = &saved
         && cfg.model_family == crate::Family::Kokoro
+        && opts
+            .name
+            .as_deref()
+            .is_none_or(|name| crate::voices::kokoro_language(name).is_ok())
     {
         let name = opts.name.as_deref().unwrap_or(&cfg.kokoro_voice);
         let lang = crate::voices::kokoro_language(name)?;
         let issue = if lang == "ja" {
-            crate::voices::japanese_error(&cfg)?
+            crate::voices::japanese_error(cfg)?
         } else {
             None
         };
@@ -630,7 +668,11 @@ pub async fn inspect(opts: Inspect) -> Result<()> {
         }
         return Ok(());
     }
-    let dir = voice_directory(opts.name.as_deref())?;
+    let dir = voice_directory(
+        opts.name
+            .as_deref()
+            .or_else(|| saved.as_ref()?.qwen_speaker.as_deref()),
+    )?;
     if !opts.json {
         println!("Voice {}", dir.display().to_string().escape_debug());
     }

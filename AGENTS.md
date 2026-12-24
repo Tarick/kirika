@@ -18,6 +18,9 @@ Run commands from the repository root. The Linux release workflow uses Rust 1.10
 
 Use four-space indentation, `snake_case` for modules and functions, and `UpperCamelCase` for types. Check formatting with `cargo fmt --check`. Run `cargo clippy --locked --all-targets --all-features -- -D warnings`, then repeat with `--no-default-features` replacing `--all-features`.
 
+This project must be Python free - Python scripts can be generated for the preliminary testing of some concept, but in the end no Python script must reside in the repository.
+
+
 ## Testing
 
 Run both `cargo test --locked` and `cargo test --locked --no-default-features`. Put unit tests beside the implementation. Use `#[test]` for synchronous cases and `#[tokio::test]` for async cases. Name tests after observable behavior, such as `headless_setup_preserves_the_external_worker_and_model`.

@@ -12,7 +12,7 @@ In a second terminal, run `kirika status`. Wait for `"ready":true` and check tha
 
 If `audio` is `unavailable`, run `wpctl inspect @DEFAULT_AUDIO_SINK@` as the user running Kirika. When an MCP host omits both `PIPEWIRE_RUNTIME_DIR` and `XDG_RUNTIME_DIR`, Kirika looks for PipeWire in `/run/user/<uid>`. For a custom session, set `PIPEWIRE_RUNTIME_DIR` in the environment that starts Kirika.
 
-Kokoro [selects a voice by language](setup.md#choose-speech-languages). The examples below use Higgs, which supports mixing languages. For either model, `--language` also selects optional [pronunciation rules](#delivery-profiles-and-pronunciation).
+Kokoro [selects a voice by language](setup.md#choose-speech-languages). Qwen3-TTS uses `--language` to guide speech in the selected voice. The examples below use Higgs, which supports mixing languages. For all models, `--language` also selects optional [pronunciation rules](#delivery-profiles-and-pronunciation).
 
 ```sh
 kirika speak --http 'The build finished.'
@@ -49,14 +49,21 @@ kirika unmute
 
 ## Voices and delivery
 
-Run `kirika list-voices` against the running server. **Kokoro** defaults to `af_heart`. Its response includes `languages` (voice IDs to language codes), `language_voices` (configured defaults) and `unavailable` when presets lack resources. Check a single preset locally with `kirika inspect-voice jf_alpha --json`. Use `kirika speak --http --voice af_bella "Tests passed."` or `kirika speak --http --voice jf_alpha "テストが完了しました。"`. Stop the service before changing the persisted default with `kirika init --voice af_bella`.
+Run `kirika voices list` against the running server. In a terminal, Kirika shows the default voice first, groups presets by language and flags unavailable voices. Use `kirika voices list --json` for indented JSON. Piping or redirecting `kirika voices list` without the flag keeps the JSON on one line.
 
-Kokoro accepts volume, pronunciation and queue settings. Kirika rejects emotion, sound effects, style, pitch and speed for Kokoro, including settings inherited from profiles. Reference imports and recording previews apply to Higgs.
+**Kokoro** defaults to `af_heart`. Its JSON includes `languages` (voice IDs to language codes), `language_voices` (configured defaults) and `unavailable` when presets lack resources. Check a single preset locally with `kirika voices inspect jf_alpha --json`. Use `kirika speak --http --voice af_bella "Tests passed."` or `kirika speak --http --voice jf_alpha "テストが完了しました。"`. Stop the service before changing the persisted default with `kirika voices default af_bella`.
 
-**Higgs** starts with `test`. After [adding a second voice](voices.md#add-a-named-voice), the response might look like this.
+**Qwen3-TTS Base** uses the [same imported voices as Higgs](voices.md#use-a-reference-with-qwen3-tts). Try `kirika speak --http --voice assistant --language ja 'テストが完了しました。'`. An exported CustomVoice model exposes only its packaged speaker.
 
-```json
-{"default_voice":"test","voices":["kirika","test"]}
+Kokoro and Qwen accept volume, pronunciation and queue settings. Kirika rejects emotion, sound effects, style, pitch and speed for these models, including settings inherited from profiles.
+
+**Higgs** starts with `test`. After [adding a second voice](voices.md#add-a-named-voice), you might see this in the terminal.
+
+```text
+Default voice: test
+
+Voices
+  kirika  test
 ```
 
 Use the names exactly as listed. The same optional settings work with MCP `speak`, HTTP `POST /v1/speak` and the corresponding `speak` flags in both CLI builds. Explicit settings take precedence over [profile settings](#delivery-profiles-and-pronunciation). The server uses its default voice when neither the request nor the profile selects one.
@@ -68,7 +75,7 @@ kirika speak --http --voice test --style whispering --speed slow --pitch low 'On
 
 | Field | Accepted values |
 | --- | --- |
-| `voice` | One name from `list_voices` or `kirika list-voices` |
+| `voice` | One name from `list_voices` or `kirika voices list` |
 | `emotion` | `elation`, `amusement`, `enthusiasm`, `determination`, `pride`, `contentment`, `affection`, `relief`, `contemplation`, `confusion`, `surprise`, `awe`, `longing`, `arousal`, `anger`, `fear`, `disgust`, `bitterness`, `sadness`, `shame`, `helplessness` |
 | `sfx` | `cough`, `laughter`, `crying`, `screaming`, `burping`, `humming`, `sigh`, `sniff`, `sneeze` |
 | `style` | `singing`, `shouting`, `whispering` |
@@ -76,7 +83,7 @@ kirika speak --http --voice test --style whispering --speed slow --pitch low 'On
 | `pitch` | `low`, `high` |
 | `volume` | Integer percent from 0 to 200. Default 100. |
 | `profile` | Configured profile name |
-| `language` | Kokoro voice selection and pronunciation dictionary tag such as `ja` or `en-US` |
+| `language` | Qwen synthesis, Kokoro voice selection and pronunciation dictionary tag such as `ja` or `en-US` |
 | `priority` | `normal` (default), `urgent` |
 | `expires_in` | Integer seconds from 1 to 31,536,000 in HTTP and MCP. CLI flag `--expires-in`. |
 | `group` | Identifier for replacing a pending notification at the same destination |

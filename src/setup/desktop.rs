@@ -153,7 +153,7 @@ fn unpack(archive: &Path, dir: &Path, files: &[&str]) -> Result<()> {
     )
 }
 
-fn worker(m: &mut Manifest, cuda: bool) -> Result<PathBuf> {
+fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
     ensure!(
         cfg!(all(target_arch = "x86_64", target_os = "linux")),
         "automatic workers require Linux x86-64, specify --engine for another platform"
@@ -164,6 +164,11 @@ fn worker(m: &mut Manifest, cuda: bool) -> Result<PathBuf> {
     if ready(m, &dest, "audiocpp_server", Kind::Worker)?
         && m.files
             .contains_key(&dest.join("model_specs/kokoro_tts.json"))
+        && (family != Family::Qwen
+            || (m
+                .files
+                .contains_key(&dest.join("model_specs/qwen3_tts.json"))
+                && (cuda || m.files.contains_key(&dest.join("audiocpp_gguf")))))
     {
         return Ok(exe);
     }
@@ -190,12 +195,15 @@ fn worker(m: &mut Manifest, cuda: bool) -> Result<PathBuf> {
         Ok(file)
     };
     eprintln!("Preparing {name} worker");
-    let files = [
+    let mut files = vec![
         "./audiocpp_server",
         "./LICENSE",
         "./model_specs/higgs_audio_tts.json",
         "./model_specs/kokoro_tts.json",
     ];
+    if family == Family::Qwen {
+        files.push("./model_specs/qwen3_tts.json");
+    }
     if cuda {
         let worker = fetch(
             "cuda",
@@ -230,18 +238,12 @@ fn worker(m: &mut Manifest, cuda: bool) -> Result<PathBuf> {
             format!("{AUDIO}-bin-ubuntu-x64-vulkan-portable.tar.gz"),
             "fb6d918539859dd72f61f8b1db73ba10cf171e75524cefb8a17863a35a75bf4d",
         )?;
-        unpack(
-            &worker,
-            &stage,
-            &[
-                "--wildcards",
-                files[0],
-                files[1],
-                files[2],
-                files[3],
-                "./libggml*.so*",
-            ],
-        )?;
+        if family == Family::Qwen {
+            files.push("./audiocpp_gguf");
+        }
+        files.insert(0, "--wildcards");
+        files.push("./libggml*.so*");
+        unpack(&worker, &stage, &files)?;
     }
     publish(m, &stage, &dest, Kind::Worker)?;
     for archive in archives {
@@ -350,6 +352,8 @@ fn weights(
             "-multilingual"
         } else if family == Family::Kokoro {
             "-kokoro"
+        } else if family == Family::Qwen {
+            "-qwen"
         } else {
             ""
         };
@@ -429,7 +433,7 @@ pub async fn prepare(m: &mut Manifest, plan: selection::Plan) -> Result<Config> 
                 .as_ref()
                 .is_none_or(|p| m.files.contains_key(p) || p == &expected && !p.exists())
             {
-                match worker(m, cuda) {
+                match worker(m, cuda, cfg.model_family) {
                     Ok(path) => *slot = Some(path),
                     Err(e) if auto_gpu && slot.is_none() => {
                         eprintln!(
@@ -549,6 +553,15 @@ pub fn initialize(m: &Manifest, cfg: &Config) -> Result<()> {
             init.arg("--language-voice")
                 .arg(format!("{lang}={}", cfg.voice_for(lang)?));
         }
+    }
+    if let Some(speaker) = &cfg.qwen_speaker {
+        init.arg("--speaker").arg(speaker);
+    } else if matches!(cfg.model_family, Family::Qwen | Family::Higgs)
+        && cfg.voice_dir.parent() == Some(m.paths.data.join("voices").as_path())
+        && let Some(name) = cfg.voice_dir.file_name().and_then(|s| s.to_str())
+        && crate::speech::voice_name(name).is_ok()
+    {
+        init.arg("--voice").arg(name);
     }
     for (key, value) in [
         ("--engine", &cfg.engine),

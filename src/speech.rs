@@ -100,7 +100,7 @@ pub struct Speech {
         skip_serializing_if = "Option::is_none"
     )]
     pub profile: Option<String>,
-    /// Language for Kokoro voice selection and pronunciation rules, e.g. ja. A voice overrides automatic selection.
+    /// Language for Qwen synthesis, Kokoro voice selection and pronunciation rules, e.g. ja.
     #[arg(long, value_parser = language_name)]
     #[schemars(
         length(min = 1, max = 64),

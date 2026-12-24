@@ -46,6 +46,7 @@ Choose **Desktop** and select your languages. Setup recommends a model for your 
 | Model | Best for | Download |
 | --- | --- | --- |
 | [Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M) | CPU or smaller GPU, up to 54 built-in voices | 190 MB, or 933 MB with Japanese |
+| [Qwen3-TTS 0.6B Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) | [Clone a recorded voice](docs/voices.md#use-a-reference-with-qwen3-tts) on CPU, including English and Japanese | 1.99 GB |
 | [Higgs Audio v3 4B](https://huggingface.co/bosonai/higgs-tts-3-4b) | Multilingual speech, expressive delivery and custom voices on a larger GPU | 5.1 GB |
 
 Setup installs `kirika` in `~/.local/bin` by default. Add that directory to your `PATH` if needed. For [Codex or Claude Code](docs/agents.md), choose MCP registration during setup to also install the `kirika-mcp` skill. Ask for speech explicitly, for example “Announce the test result aloud.” The first local tool call starts a shared background service. After 15 idle minutes, it releases the model and reloads it for the next speech request. No systemd or administrator access is needed for this mode.
@@ -69,7 +70,7 @@ kirika speak --http --wait 'Your build is ready.'
 
 | Task | Command |
 | --- | --- |
-| List available voices | `kirika list-voices` |
+| List available voices | `kirika voices list` |
 | See active and waiting jobs | `kirika queue` |
 | Check or cancel one job | `kirika status JOB_ID` or `kirika cancel JOB_ID` |
 | Stop all speech and clear the queue | `kirika stop` |
@@ -84,7 +85,7 @@ By default, server playback returns a job ID as soon as the message joins the qu
 
 - [Install and maintain Kirika](docs/setup.md) — models, languages, storage and removal
 - [Customize notifications](docs/notifications.md) — priorities, voices, pronunciation and quiet hours
-- [Create a Higgs voice](docs/voices.md) — recording imports, previews and backups
+- [Create a voice](docs/voices.md) — Higgs and Qwen references, previews and [full Qwen fine-tuning on CPU or CUDA](docs/voices.md#full-supervised-fine-tuning)
 - [Listen on a laptop](docs/remote.md) — client setup, SSH and headless servers
 - [Connect Codex or Claude Code](docs/agents.md) — MCP registration and the voice notification skill
 - [Use the HTTP API](docs/http.md) — curl examples, endpoints, streaming and safe retries

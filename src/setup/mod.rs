@@ -16,8 +16,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
+pub(crate) use manifest::absent;
+#[cfg(feature = "server")]
+pub(crate) use manifest::install_import;
 pub(crate) use manifest::{Kind, reset_client_settings, written};
-use manifest::{Manifest, absent, hash};
+use manifest::{Manifest, hash};
 use std::{
     env, fs,
     io::{self, IsTerminal, Write},
@@ -26,7 +29,7 @@ use std::{
     process::Command,
 };
 
-use crate::model::{HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE};
+use crate::model::{HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE, QWEN_FILE};
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
 enum Startup {
@@ -57,6 +60,10 @@ pub struct Options {
     #[cfg(feature = "server")]
     #[arg(long,value_enum,conflicts_with_all=["client","move_home","move_models"])]
     model_family: Option<selection::Choice>,
+    /// Existing reference voice for Qwen3 Base or Higgs.
+    #[cfg(feature = "server")]
+    #[arg(long, value_parser=crate::speech::voice_name, conflicts_with_all=["client","move_home","move_models"])]
+    voice: Option<String>,
     /// Use an existing GGUF file in place.
     #[arg(long)]
     model: Option<PathBuf>,
@@ -177,7 +184,7 @@ pub fn wizard(cli: &mut Cli) -> Result<()> {
                 }
             }
         }
-        o.with_import = o.with_import || confirm("Include offline voice import tools for Higgs?")?;
+        o.with_import = o.with_import || confirm("Include offline voice import tools?")?;
         if !o.systemd && o.startup.is_none() {
             let choices = if o.portable {
                 "[o]n demand from MCP or [m]anually"
@@ -544,7 +551,7 @@ pub async fn repair() -> Result<()> {
     let mut m = Manifest::load(&p)?;
     for (path, e) in &m.files {
         if !absent(path)? {
-            e.check(path)?;
+            e.maintenance_snapshot(path)?;
         } else {
             eprintln!("Missing {}", path.display());
         }
@@ -570,7 +577,7 @@ pub async fn repair() -> Result<()> {
     let mut m = Manifest::load(&p)?;
     integrations::restore(&mut m)?;
     for (path, e) in &m.files {
-        e.check(path)
+        e.maintenance_snapshot(path)
             .with_context(|| format!("restore {} from backup", path.display()))?;
     }
     restart.resume()?;

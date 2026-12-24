@@ -253,7 +253,7 @@ async fn lifecycle(root: &Path) -> Result<()> {
         }
     }
     eprintln!("Startup repaired only the missing and corrupt clips");
-    let catalog = cli(root, &port, &["list-voices"]).await?;
+    let catalog = cli(root, &port, &["voices", "list"]).await?;
     ensure!(catalog == serde_json::json!({"default_voice":"test","voices":["alternate","test"]}));
     let worker = children(&server)?["audiocpp_server"];
     notification(
