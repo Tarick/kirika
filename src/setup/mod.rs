@@ -9,7 +9,7 @@ pub(crate) mod demand;
 #[cfg(feature = "server")]
 mod desktop;
 #[cfg(feature = "server")]
-pub(crate) use desktop::{Download, download_model, ensure_worker_family};
+pub(crate) use desktop::{download_model, ensure_worker_family};
 mod integrations;
 mod manifest;
 mod migrate;
@@ -42,7 +42,17 @@ use std::{
     process::Command,
 };
 
-use crate::model::{HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE, QWEN_FILE};
+#[cfg(feature = "server")]
+pub(crate) fn package_path(id: &str) -> Result<PathBuf> {
+    let root = if let Some(dir) = variable("KIRIKA_MODELS_DIR") {
+        paths::absolute(&dir)?
+    } else if !absent(&paths::xdg("XDG_STATE_HOME", ".local/state")?.join("installation.json"))? {
+        Manifest::load(&Paths::current()?)?.models_dir
+    } else {
+        paths::xdg("XDG_DATA_HOME", ".local/share")?.join("models")
+    };
+    Ok(root.join(&crate::catalog::builtin(id).filename))
+}
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
 pub(crate) enum Startup {

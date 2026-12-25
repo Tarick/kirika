@@ -18,7 +18,7 @@ The commands below use the installed `kirika`. For a source build, substitute `.
 | `kirika voices create kirika --designer higgs --seed 77` | Desktop, generates a neutral reference using Higgs |
 | `kirika voices create assistant --description "A soft, warm narrator" --model design.gguf --emotions available` | Desktop, creates a reference using Qwen VoiceDesign |
 | `kirika voices enrich assistant --higgs-model higgs.gguf` | Desktop, generates missing expressions |
-| `kirika voices verify assistant --base ./Qwen3-TTS-12Hz-0.6B-Base` | Desktop, evaluates the references using local models |
+| `kirika voices verify assistant` | Desktop, evaluates the references using local models |
 | `kirika voices train assistant` and `kirika voices export assistant` | Desktop, Qwen embedding fitting, [supervised fine-tuning](#full-supervised-fine-tuning) and conversion |
 | `kirika voices delete assistant --dry-run` | Desktop, [preview removal of a voice or training results](#delete-a-voice-or-retrain-it) |
 
@@ -49,7 +49,7 @@ kirika voices create narrator --designer higgs --seed 81 --language ja \
 kirika voices inspect narrator --json
 ```
 
-For Higgs creation, use either `--model` or `--higgs-model` to select the same GGUF for the base and expressions. Otherwise Kirika uses the initial Higgs model, a single registered Higgs model or the standard file under the data directory's `models/` folder. With multiple additional Higgs models, specify a path. For control over the speaker's characteristics, use [Qwen VoiceDesign](#design-a-voice).
+For Higgs creation, use either `--model` or `--higgs-model` to select the same GGUF for the base and expressions. Otherwise Kirika uses the initial Higgs model, a single registered Higgs model or the built-in package in the configured models directory. With multiple additional Higgs models, specify a path. For control over the speaker's characteristics, use [Qwen VoiceDesign](#design-a-voice).
 
 **To use your own reference**, create a new directory for the voice and place both files in it before selecting the voice. The WAV must be non-silent 24 kHz mono PCM16 lasting 1–60 seconds. Its UTF-8 plain-text transcript should match the words spoken. Before using a human recording, review [Boson’s license](https://huggingface.co/bosonai/higgs-tts-3-4b/blob/main/LICENSE), obtain the speaker’s explicit, verifiable consent and confirm your rights to the recording.
 
@@ -137,10 +137,19 @@ With Qwen Base the example requires a happy reference. To change the default on 
 
 ## Design a voice
 
-Use a local [Qwen3-TTS 1.7B VoiceDesign](https://github.com/0xShug0/audio.cpp/blob/v0.9.9/docs/models/qwen3_tts.md#qwen3-tts-voicedesign) GGUF to make one speaker reference. The designer takes a description and reads a prepared script. Kirika then uses that recording to clone the same speaker across expressions. Qwen VoiceDesign is the default designer and requires `--description`. Its default is `--emotions all`, which also needs Higgs. No model is downloaded by these commands.
+Use a local [Qwen3-TTS 1.7B VoiceDesign](https://github.com/0xShug0/audio.cpp/blob/v0.9.9/docs/models/qwen3_tts.md#qwen3-tts-voicedesign) GGUF to make one speaker reference. The designer takes a description and reads a prepared script. Kirika then uses that recording to clone the same speaker across expressions. Qwen VoiceDesign is the default designer and requires `--description`. Its default is `--emotions all`, which also needs Higgs. Creation uses local files. On a managed installation, [download the designer](setup.md#model-catalog) once, then create a neutral voice from a prompt without recordings or training.
 
 ```sh
-kirika voices create narrator --designer qwen-voicedesign \
+kirika models download qwen-voicedesign
+kirika voices create narrator --language ja --seed 42 --emotions available \
+  --description "A mature, warm Japanese narrator with a soft, airy voice"
+kirika voices preview narrator
+```
+
+For a local designer and a complete set of expressions, use a fresh name and a Higgs model.
+
+```sh
+kirika voices create storyteller --designer qwen-voicedesign \
   --description "A mature, warm Japanese narrator with a soft, airy voice" \
   --language ja --model /models/qwen-design.gguf --seed 42 \
   --higgs-model /models/higgs.gguf
@@ -148,7 +157,7 @@ kirika voices create narrator --designer qwen-voicedesign \
 
 - Use `--emotions available` without generation options to create just the base for preview. You can enrich it later. Use a new name and a different seed to compare another identity.
 - Use `--candidates 4` to try four successive seeds and choose a clear neutral reading using SenseVoice, language, transcript agreement and clipping checks. The default is one take. Preview it to judge the voice against your description.
-- Without `--model`, Kirika looks in the data directory under `models/qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf`. Both creation and enrichment accept `--engine /path/to/audiocpp_server`, `--backend` and `--device` to override saved settings. They leave the configured default and active model unchanged.
+- Without `--model`, Kirika looks for the built-in VoiceDesign file in the configured models directory shown by `kirika paths`. Both creation and enrichment accept `--engine /path/to/audiocpp_server`, `--backend` and `--device` to override saved settings. They leave the configured default and active model unchanged.
 - Design and generation scripts support `en`, `ja`, `zh` and `ko`. This limits the preparation scripts only. The synthesis model determines playback languages.
 
 ## Fill missing expressions
@@ -169,15 +178,15 @@ New pairs include a private versioned `voice.toml` alongside the WAV and transcr
 A valid WAV can still sound like the wrong person or convey a different emotion. Install the [analysis tools](#import-recordings) and obtain the original [Qwen 0.6B Base snapshot](#train-and-export-a-qwen-speaker) with its speaker encoder. Run the first check on the stored clips and the second on the same sentence synthesized with each available expression. The second check uses the configured Higgs or Qwen Base model, with temporary audio and no playback.
 
 ```sh
-base=/models/Qwen3-TTS-12Hz-0.6B-Base
-kirika voices verify assistant --base "$base"
-kirika voices verify assistant --base "$base" --language ja \
+kirika models download qwen-base-bf16
+kirika voices verify assistant
+kirika voices verify assistant --language ja \
   --synthesize '会議は午後三時から始まります。資料は机の上にあります。'
 ```
 
-The JSON report includes per-expression results. Incomplete coverage or failed checks return a nonzero exit status. The base is tested for neutral delivery. The other clips must match their labels. Kirika checks SenseVoice predictions, normalized transcript agreement (at least 0.75), clipped samples (at most 1%) and speaker embedding cosine similarity (default minimum 0.65, adjustable with `--min-similarity`). These thresholds are heuristics. Listen to the results before relying on them. Verification describes that run and is never cached as a permanent guarantee.
+To use an existing snapshot elsewhere, pass `--base /path/to/snapshot`. The JSON report includes per-expression results. Incomplete coverage or failed checks return a nonzero exit status. The base is tested for neutral delivery. The other clips must match their labels. Kirika checks SenseVoice predictions, normalized transcript agreement (at least 0.75), clipped samples (at most 1%) and speaker embedding cosine similarity (default minimum 0.65, adjustable with `--min-similarity`). These thresholds are heuristics. Listen to the results before relying on them. Verification describes that run and is never cached as a permanent guarantee.
 
-To screen **generated expressions before installation**, pass `--verify-base "$base"` when generating. Kirika tries up to three seeds per missing expression and keeps the first passing clip. Adjust with `--attempts 1` through `--attempts 10`. Use `--tools-dir` for a nonstandard analysis installation. If no candidate passes, Kirika stops before publishing the generated pairs. Existing recordings are unaffected.
+To screen **generated expressions before installation**, pass `--verify-base /path/to/snapshot` when generating. Kirika tries up to three seeds per missing expression and keeps the first passing clip. Adjust with `--attempts 1` through `--attempts 10`. Use `--tools-dir` for a nonstandard analysis installation. If no candidate passes, Kirika stops before publishing the generated pairs. Existing recordings are unaffected.
 
 ## Preview a recording
 
@@ -199,13 +208,13 @@ For an existing [audio.cpp installation](manual-install.md), use `kirika setup l
 
 ### Packaged speakers
 
-For an instruction-capable Qwen 1.7B CustomVoice GGUF, run `kirika setup local --configure-only --model /models/custom.gguf --speaker Vivian --speaker-instructions --backend cpu`. Kirika translates an emotion into a separate style instruction. Only enable this for a compatible checkpoint. The speaker selected by `--speaker` is the default. Other speakers in the same GGUF are available by name. Kirika preserves the spelling of the configured default and lists the other speaker IDs in lowercase. Older files without readable speaker metadata expose only the configured speaker. The 0.6B exports below do not support this mode. Keep the original references to switch back to emotional cloning.
+For an instruction-capable Qwen 1.7B CustomVoice GGUF, run `kirika setup local --configure-only --model /models/custom.gguf --speaker Vivian --speaker-instructions --backend cpu`. Kirika translates an emotion into a separate style instruction. Only enable this for a compatible checkpoint. The speaker selected by `--speaker` is the default. Other speakers in the same GGUF are available by name. Kirika preserves the spelling of the configured default and lists the other speaker IDs in lowercase. CustomVoice requires an embedded speaker table. The 0.6B exports below do not support this mode. Keep the original references to switch back to emotional cloning.
 
 ## Use several models together
 
 Start with an existing desktop or headless setup. Stop the service before adding or removing models or changing the saved default. Use `kirika shutdown` for an on-demand server. The initial model stays configured, with its current family name as its model ID.
 
-For example, on a Kokoro installation, add Qwen CustomVoice using **one** of these commands.
+Run `kirika models catalog` to see the [available packages](setup.md#model-catalog). For example, on a Kokoro installation, add Qwen CustomVoice using **one** of these commands.
 
 ```sh
 kirika models add custom --download qwen-custom-0.6b
@@ -263,7 +272,13 @@ Choose a method for the same imported dataset. Use the same method for training 
 2. Obtain the original [0.6B Base snapshot](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base/tree/5d83992436eae1d760afd27aff78a71d676296fc) once. Training reads BF16 safetensors, tokenizer files and configuration. The inference GGUF alone is insufficient. Allow about 2.5 GB for the snapshot, then about 2.5 GB for each checkpoint and 1.7 GB for each Q8 export, plus recordings and temporary space.
 3. Use the managed CPU installation above for the converter, or provide a trusted [audio.cpp converter](https://github.com/0xShug0/audio.cpp/releases/tag/v0.9.9) with `--converter /path/to/audiocpp_gguf`. Keep the matching model specs and shared libraries beside it. Kirika also checks for `audiocpp_gguf` on `PATH`.
 
-For example, with Git LFS installed, download the tested revision into a new directory.
+On a managed installation, use the [catalog](setup.md#model-catalog) to fetch and verify the files. The command prints the snapshot directory.
+
+```sh
+base="$(kirika models download qwen-base-bf16)"
+```
+
+Alternatively, with Git LFS installed, download the tested revision into a new directory.
 
 ```sh
 base="$PWD/Qwen3-TTS-12Hz-0.6B-Base"
@@ -272,7 +287,7 @@ GIT_LFS_SKIP_SMUDGE=1 git -C "$base" checkout 5d83992436eae1d760afd27aff78a71d67
 git -C "$base" lfs pull
 ```
 
-If you have the snapshot already, set `base` to its directory. Without `--base`, Kirika looks under the application data directory in `models/Qwen3-TTS-12Hz-0.6B-Base`. Stop the server before either workflow. Training and export run offline and leave the active configuration unchanged.
+If you have the snapshot already, set `base` to its directory. Without `--base`, training and verification look for the built-in snapshot in the configured models directory shown by `kirika paths`. Stop the server before either workflow. Training and export run offline and leave the active configuration unchanged.
 
 ### Full supervised fine-tuning
 

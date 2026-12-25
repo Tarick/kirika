@@ -2,6 +2,8 @@
 //! local audio.cpp-shaped worker. No GPU or PipeWire session is required.
 #![cfg(all(target_os = "linux", feature = "server"))]
 
+#[path = "fixtures/gguf.rs"]
+mod gguf;
 #[path = "fixtures/mock_worker.rs"]
 mod worker;
 
@@ -45,11 +47,11 @@ fn profile(root: &Path) -> Result<()> {
     for dir in [&config, &voice, &bin, &run] {
         fs::create_dir_all(dir)?;
     }
-    fs::write(root.join("model.gguf"), b"mock model")?;
+    model_file(&root.join("model.gguf"), "higgs_audio_tts")?;
     fs::write(
         config.join("config.toml"),
         format!(
-            "engine = {:?}\nmodel = {:?}\nbackend = \"vulkan\"\ndevice = \"Mock GPU\"\nvoice_dir = {:?}\n",
+            "model_family = 'higgs'\nengine = {:?}\nmodel = {:?}\nbackend = \"vulkan\"\ndevice = \"Mock GPU\"\nvoice_dir = {:?}\n",
             root.join("audiocpp_server"),
             root.join("model.gguf"),
             voice
@@ -640,15 +642,7 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
 }
 
 fn model_file(path: &Path, family: &str) -> Result<()> {
-    let mut bytes = b"GGUF".to_vec();
-    bytes.resize(24, 0);
-    let key = "audiocpp.model_spec.family";
-    bytes.extend((key.len() as u64).to_le_bytes());
-    bytes.extend(key.as_bytes());
-    bytes.extend(8u32.to_le_bytes());
-    bytes.extend((family.len() as u64).to_le_bytes());
-    bytes.extend(family.as_bytes());
-    fs::write(path, bytes)?;
+    fs::write(path, gguf::tagged(family))?;
     Ok(())
 }
 
@@ -729,7 +723,7 @@ async fn switch_families_and_keep_the_original_voice() -> Result<()> {
     let root = tmp.path();
     profile(root)?;
     let path = root.join("config/kirika/config.toml");
-    let legacy = fs::read(&path)?;
+    let saved = fs::read(&path)?;
     let reference = root.join("data/kirika/voices/test/reference.wav");
     let original = fs::read(&reference)?;
     let new = root.join("renamed.gguf");
@@ -755,11 +749,11 @@ async fn switch_families_and_keep_the_original_voice() -> Result<()> {
         cmd
     };
     let mismatch = switch().args(["--model-family", "higgs"]).output().await?;
-    ensure!(!mismatch.status.success() && fs::read(&path)? == legacy);
+    ensure!(!mismatch.status.success() && fs::read(&path)? == saved);
     let failed = switch().env("MOCK_NO_KOKORO", "1").output().await?;
-    ensure!(!failed.status.success() && fs::read(&path)? == legacy);
+    ensure!(!failed.status.success() && fs::read(&path)? == saved);
     let failed_probe = switch().env("MOCK_NO_JAPANESE", "1").output().await?;
-    ensure!(!failed_probe.status.success() && fs::read(&path)? == legacy);
+    ensure!(!failed_probe.status.success() && fs::read(&path)? == saved);
     ensure!(String::from_utf8_lossy(&failed_probe.stderr).contains("Speech test for ja failed"));
     let out = switch().output().await?;
     ensure!(
@@ -1118,7 +1112,7 @@ async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() ->
         )?;
     }
     let model = root.join("base.gguf");
-    model_file(&model, "qwen3_tts")?;
+    qwen_model(&model, br#"{"tts_model_type":"base"}"#)?;
     let config = root.join("config/kirika/config.toml");
     let original = fs::read(&config)?;
     let configure = |voice: &str| {
@@ -1253,7 +1247,7 @@ async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() ->
             && expressive[0]["voice"] == "test:happy"
     );
     let custom = root.join("trained.gguf");
-    model_file(&custom, "qwen3_tts")?;
+    single_speaker(&custom, "sakura")?;
     ensure!(
         configured(root)
             .args(["setup", "headless", "--configure-only", "--model"])
@@ -1414,7 +1408,10 @@ async fn design_enrich_and_clone_share_private_references() -> Result<()> {
     let config = root.join("config/kirika/config.toml");
     let original = fs::read(&config)?;
     let model = root.join("design.gguf");
-    model_file(&model, "qwen3_tts")?;
+    qwen_model(
+        &model,
+        br#"{"tts_model_type":"voice_design","tts_model_size":"1b7"}"#,
+    )?;
     let voice = root.join("data/kirika/voices/designed");
     let create = || {
         let mut cmd = configured(root);
@@ -1512,13 +1509,15 @@ async fn design_enrich_and_clone_share_private_references() -> Result<()> {
     ensure!(fs::read_to_string(pair.join("reference.txt"))? == transcript);
     ensure!(fs::read(&config)? == original);
 
+    let base_model = root.join("base.gguf");
+    qwen_model(&base_model, br#"{"tts_model_type":"base"}"#)?;
     // Keep the active worker fixed while switching the reference preset.
     fs::write(
         &config,
         format!(
             "model_family = \"qwen3-tts\"\nengine = {:?}\nmodel = {:?}\nbackend = \"cpu\"\nvoice_dir = {:?}\n",
             root.join("audiocpp_server"),
-            model,
+            base_model,
             voice
         ),
     )?;
@@ -1541,6 +1540,7 @@ async fn design_enrich_and_clone_share_private_references() -> Result<()> {
     let body = last()?;
     ensure!(body["voice"] == "designed:happy" && body["input"] == "Tests passed.");
     ensure!(body["options"].get("instruct").is_none());
+    single_speaker(&base_model, "sakura")?;
     let config_text = fs::read_to_string(&config)?;
     fs::write(&config, format!("{config_text}qwen_speaker = \"Sakura\"\n"))?;
     let packaged = || {
@@ -1560,7 +1560,7 @@ async fn design_enrich_and_clone_share_private_references() -> Result<()> {
     ensure!(
         body["options"]["instruct"] == "Speak with anger."
             && body["input"] == "Again."
-            && body.get("voice").is_none()
+            && body["voice"] == "sakura"
     );
     // Packaged speech no longer uses the reference directory. The designer
     // can reuse its name immediately, including after a complete enrichment.
@@ -1586,9 +1586,16 @@ async fn design_enrich_and_clone_share_private_references() -> Result<()> {
 }
 
 fn custom_model(path: &Path) -> Result<()> {
-    model_file(path, "qwen3_tts")?;
-    let mut data = fs::read(path)?;
-    let config = br#"{"tts_model_type":"custom_voice","tts_model_size":"1b7","talker_config":{"spk_id":{"vivian":1,"serena":2}}}"#;
+    qwen_model(path, br#"{"tts_model_type":"custom_voice","tts_model_size":"1b7","talker_config":{"spk_id":{"vivian":1,"serena":2}}}"#)
+}
+
+fn single_speaker(path: &Path, speaker: &str) -> Result<()> {
+    let config = serde_json::json!({"tts_model_type":"custom_voice","tts_model_size":"1b7","talker_config":{"spk_id":{(speaker):1}}});
+    qwen_model(path, &serde_json::to_vec(&config)?)
+}
+
+fn qwen_model(path: &Path, config: &[u8]) -> Result<()> {
+    let mut data = gguf::tagged("qwen3_tts");
     let mut array = |name: &str, kind: u32, count: u64, payload: &[u8]| {
         let key = format!("audiocpp.embedded_files.{name}");
         data.extend((key.len() as u64).to_le_bytes());
@@ -1638,6 +1645,7 @@ async fn deleting_the_last_reference_preserves_the_builtin_default() -> Result<(
     let custom = root.join("custom.gguf");
     custom_model(&custom)?;
     let config = root.join("config/kirika/config.toml");
+    qwen_model(&root.join("model.gguf"), br#"{"tts_model_type":"base"}"#)?;
     let settings = format!(
         "model_family='qwen3-tts'\nmodel={:?}\nvoice_dir={mamiko:?}\n\
          default_voice='aiden'\n[[models]]\nid='custom'\nfamily='qwen3-tts'\n\
@@ -1684,7 +1692,7 @@ async fn a_registered_reference_and_its_alias_remain_protected() -> Result<()> {
     let config = root.join("config/kirika/config.toml");
     let original = fs::read_to_string(&config)?;
     let base = root.join("base.gguf");
-    model_file(&base, "qwen3_tts")?;
+    qwen_model(&base, br#"{"tts_model_type":"base"}"#)?;
     let custom = root.join("custom.gguf");
     custom_model(&custom)?;
     for (binding, reason) in [
@@ -1758,11 +1766,11 @@ async fn routes_builtin_reference_and_trained_voices_in_one_service() -> Result<
     let custom = root.join("custom.gguf");
     custom_model(&custom)?;
     let trained = root.join("trained.gguf");
-    model_file(&trained, "qwen3_tts")?;
+    single_speaker(&trained, "test")?;
     let kokoro = root.join("kokoro.gguf");
     model_file(&kokoro, "kokoro_tts")?;
     let base = root.join("base.gguf");
-    model_file(&base, "qwen3_tts")?;
+    qwen_model(&base, br#"{"tts_model_type":"base"}"#)?;
     let add = |id: &str, path: &Path, args: &[&str]| {
         let mut cmd = configured(root);
         cmd.args(["models", "add", id, "--model"])
@@ -1920,7 +1928,7 @@ async fn routes_builtin_reference_and_trained_voices_in_one_service() -> Result<
         (
             vec!["--voice", "mamiko", "--profile", "success"],
             "trained",
-            None,
+            Some("test"),
         ),
         (vec!["--voice", "ko-af_heart"], "compact", Some("af_heart")),
         (vec!["--voice", "ref-test"], "base", Some("test")),

@@ -1,3 +1,4 @@
+mod catalog;
 mod cli;
 mod client;
 #[cfg(feature = "server")]
@@ -11,6 +12,9 @@ mod process;
 mod protocol;
 mod setup;
 mod speech;
+#[cfg(all(test, feature = "server"))]
+#[path = "../tests/fixtures/gguf.rs"]
+mod test_gguf;
 mod token;
 
 #[cfg(feature = "server")]
@@ -80,7 +84,6 @@ struct Config {
     default_voice: Option<String>,
     #[serde(default = "registry::default_residency")]
     max_loaded_models: std::num::NonZeroUsize,
-    #[serde(default)]
     model_family: Family,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     qwen_speaker: Option<String>,
@@ -219,7 +222,7 @@ impl Config {
         }
         self.model_family.check(&self.model)?;
         if self.speaker_instructions {
-            model::check_qwen_instructions(&self.model, "custom_voice")?;
+            model_qwen::check_instructions(&self.model, "custom_voice")?;
         }
         self.check_language_resources()?;
         ensure!(
@@ -231,7 +234,7 @@ impl Config {
 
     // A named catalog default supersedes voice_dir. The old reference may
     // have been deleted, even if its model is still registered.
-    fn missing_legacy_reference(&self) -> Result<bool> {
+    fn uses_catalog_without_reference(&self) -> Result<bool> {
         Ok(self.default_voice.is_some() && !self.voice_dir.try_exists()?)
     }
 }

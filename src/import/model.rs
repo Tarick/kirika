@@ -17,8 +17,12 @@ pub fn load(tools: &Path, language: &str) -> Result<(Session, SenseVoice)> {
         .context("load ONNX Runtime for voice import")?
         .with_telemetry(false)
         .build()?;
-    let vad = session(&env, &tools.join("silero-v5.onnx"), 1)?;
-    let model = session(&env, &tools.join("model.int8.onnx"), 4)?;
+    let vad = session(&env, &tools.join(&crate::catalog::BUILTIN.import["vad"]), 1)?;
+    let model = session(
+        &env,
+        &tools.join(&crate::catalog::BUILTIN.import["recognizer"]),
+        4,
+    )?;
     Ok((vad, SenseVoice::new(model, tools, language)?))
 }
 
@@ -146,7 +150,7 @@ impl SenseVoice {
         );
         let language = [get(&format!("lang_{language}"))?.parse()?];
         let itn = [get("with_itn")?.parse()?];
-        let decoder = Decoder::load(&tools.join("tokens.txt"))?;
+        let decoder = Decoder::load(&tools.join(&crate::catalog::BUILTIN.import["tokens"]))?;
         drop(meta);
         Ok(Self {
             model,

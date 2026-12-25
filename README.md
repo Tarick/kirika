@@ -1,6 +1,6 @@
 # Kirika
 
-Kirika reads notifications aloud on Linux. Hear when your tests pass or when [Codex or Claude Code](docs/agents.md) needs your input.
+Kirika reads notifications aloud on Linux using text to speach engines. Hear when your tests pass or when [Codex or Claude Code](docs/agents.md) needs your input.
 
 ```sh
 cargo test && kirika notify 'All tests passed.'
@@ -45,11 +45,11 @@ Choose **Desktop** and select your languages. Setup recommends a model for your 
 
 Already have a worker and GGUF? Use [`setup local --configure-only` or `setup headless --configure-only`](docs/setup.md#configure-existing-files) to validate and save settings without installing anything.
 
-| Model | Best for | Download |
-| --- | --- | --- |
-| [Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M) | CPU or smaller GPU, up to 54 built-in voices | 190 MB, or 933 MB with Japanese |
-| [Qwen3-TTS 0.6B Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) | [Clone a recorded voice](docs/voices.md#use-a-reference-with-qwen3-tts) on CPU, including English and Japanese | 1.99 GB |
-| [Higgs Audio v3 4B](https://huggingface.co/bosonai/higgs-tts-3-4b) | Multilingual speech, expressive delivery and custom voices on a larger GPU | 5.1 GB |
+| Model                                                                       | Best for                                                                                                       | Download                        |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| [Kokoro 82M](https://huggingface.co/hexgrad/Kokoro-82M)                     | CPU or smaller GPU, up to 54 built-in voices                                                                   | 190 MB, or 933 MB with Japanese |
+| [Qwen3-TTS 0.6B Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-Base) | [Clone a recorded voice](docs/voices.md#use-a-reference-with-qwen3-tts) on CPU, including English and Japanese | 1.99 GB                         |
+| [Higgs Audio v3 4B](https://huggingface.co/bosonai/higgs-tts-3-4b)          | Multilingual speech, expressive delivery and custom voices on a larger GPU                                     | 5.1 GB                          |
 
 Setup installs `kirika` in `~/.local/bin` by default. Add that directory to your `PATH` if needed. For [Codex or Claude Code](docs/agents.md), choose MCP registration during setup to also install the `kirika-mcp` skill. Ask for speech explicitly, for example “Announce the test result aloud.” The first local tool call starts a shared background service. After 15 idle minutes, it releases the model and reloads it for the next speech request. No systemd or administrator access is needed for this mode.
 
@@ -74,20 +74,20 @@ Use `kirika COMMAND --help` for options specific to a command, including nested 
 
 For help with one mode, use `kirika setup client --help`, `kirika doctor remote --help` or `kirika serve simulate --help`. Put options after the complete command name. Existing scripts using `speak --http`, `serve --simulate`, `setup --client`, `setup --headless`, `doctor --local-only` and `doctor --remote-only` continue to work.
 
-| Task | Command |
-| --- | --- |
-| List available voices | `kirika voices list` |
-| List local models and voice counts | `kirika models list` |
-| [Generate a synthetic reference](docs/voices.md#add-a-named-voice) with Higgs, with the service stopped | `kirika voices create narrator --designer higgs --seed 77` |
-| [Add Qwen built-in voices](docs/voices.md#use-several-models-together) after setup, with the service stopped | `kirika models add custom --download qwen-custom-0.6b` |
-| Choose a registered voice for one message | `kirika notify --voice vivian 'Build complete.'` |
-| See active and waiting jobs | `kirika queue` |
-| Check or cancel one job | `kirika status JOB_ID` or `kirika cancel JOB_ID` |
-| Stop all speech and clear the queue | `kirika stop` |
-| Shut down the on-demand HTTP service | `kirika shutdown` |
-| Mute for 30 minutes or resume early | `kirika mute --for 30m` or `kirika unmute` |
-| Save a WAV silently | `kirika notify --output build.wav 'Build complete.'` |
-| Diagnose a problem | `kirika doctor`, `kirika doctor local` or `kirika doctor remote` |
+| Task                                                                                                         | Command                                                          |
+| ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
+| List available voices                                                                                        | `kirika voices list`                                             |
+| List local models and voice counts                                                                           | `kirika models list`                                             |
+| [Generate a synthetic reference](docs/voices.md#add-a-named-voice) with Higgs, with the service stopped      | `kirika voices create narrator --designer higgs --seed 77`       |
+| [Add Qwen built-in voices](docs/voices.md#use-several-models-together) after setup, with the service stopped | `kirika models add custom --download qwen-custom-0.6b`           |
+| Choose a registered voice for one message                                                                    | `kirika notify --voice vivian 'Build complete.'`                 |
+| See active and waiting jobs                                                                                  | `kirika queue`                                                   |
+| Check or cancel one job                                                                                      | `kirika status JOB_ID` or `kirika cancel JOB_ID`                 |
+| Stop all speech and clear the queue                                                                          | `kirika stop`                                                    |
+| Shut down the on-demand HTTP service                                                                         | `kirika shutdown`                                                |
+| Mute for 30 minutes or resume early                                                                          | `kirika mute --for 30m` or `kirika unmute`                       |
+| Save a WAV silently                                                                                          | `kirika notify --output build.wav 'Build complete.'`             |
+| Diagnose a problem                                                                                           | `kirika doctor`, `kirika doctor local` or `kirika doctor remote` |
 
 By default, server playback returns a job ID as soon as the message joins the queue. Add `--wait` when a script needs to know whether playback succeeded.
 

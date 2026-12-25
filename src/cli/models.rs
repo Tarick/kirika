@@ -1,10 +1,14 @@
 use super::Output;
-use crate::{model::Family, setup, speech::voice_name};
+use crate::speech::voice_name;
 use clap::Subcommand;
 use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub(crate) enum ModelCommand {
+    /// List available packages, including additions from models.toml.
+    Catalog(Output),
+    /// Download a verified package without registering it for speech.
+    Download { package: String },
     /// List local models and their voice counts.
     List(Output),
     /// Show a local model and its registered voices.
@@ -25,13 +29,10 @@ pub(crate) enum ModelCommand {
             conflicts_with = "download"
         )]
         model: Option<PathBuf>,
-        /// Download and verify a supported model after setup.
-        #[arg(long, value_enum)]
-        download: Option<setup::Download>,
-        /// Family for legacy GGUFs without an audio.cpp family tag.
-        #[arg(long)]
-        model_family: Option<Family>,
-        /// Speaker for a legacy or trained Qwen CustomVoice GGUF.
+        /// Inference package from "kirika models catalog".
+        #[arg(long, value_name = "PACKAGE")]
+        download: Option<String>,
+        /// Select the default speaker in a Qwen CustomVoice GGUF.
         #[arg(long,value_parser=voice_name, conflicts_with="voice")]
         speaker: Option<String>,
         /// Default reference for Base or Higgs, or a Kokoro preset.

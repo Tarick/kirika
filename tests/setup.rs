@@ -1,4 +1,7 @@
 //! Exercise the real installed executable without touching the host profile.
+#[cfg(feature = "server")]
+#[path = "fixtures/gguf.rs"]
+mod gguf;
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{
@@ -473,5 +476,139 @@ printf invalid >> "$2"
         &["--home", "portable", "uninstall", "--yes"],
     ))?;
     assert!(!partial.exists());
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn catalog_downloads_are_verified_resumable_and_separate_from_registration() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let temp = tempdir()?;
+    let root = temp.path();
+    let home = root.join("app");
+    let command = |args: &[&str]| {
+        let mut cmd = run(root, BIN, &["--home", "app"]);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .args(args);
+        cmd
+    };
+    let info: Value = serde_json::from_slice(&ok(&mut command(&["models", "catalog"]))?.stdout)?;
+    assert_eq!(info["models"]["qwen-voicedesign"]["purpose"], "design");
+    assert_eq!(info["models"]["qwen-base-bf16"]["purpose"], "training");
+    assert!(!home.exists());
+
+    // Create a receipt without installing a live worker.
+    ok(&mut command(&[
+        "setup",
+        "client",
+        "--portable",
+        "--yes",
+        "--server",
+        "localhost:8765",
+    ]))?;
+    let config = home.join("config/config.toml");
+    let initial = format!(
+        "model_family='kokoro'\nmodel={:?}\nvoice_dir={:?}\n",
+        root.join("old.gguf"),
+        home.join("voices")
+    );
+    let weights = gguf::tagged("kokoro_tts");
+    fs::write(root.join("old.gguf"), &weights)?;
+    let size = weights.len();
+    let digest = format!("{:x}", Sha256::digest(&weights));
+    fs::write(&config, &initial)?;
+    let catalog = home.join("config/models.toml");
+    let hash = format!("{:x}", Sha256::digest(b"test"));
+    let extension = format!(
+        r#"
+[models.tiny]
+family = "kokoro"
+format = "gguf"
+purpose = "inference"
+source = "https://example.invalid/pinned"
+filename = "small.gguf"
+size = {size}
+sha256 = "{digest}"
+
+[models.snapshot]
+family = "qwen3-tts"
+format = "safetensors"
+purpose = "training"
+source = "https://example.invalid/snapshot"
+filename = "base"
+size = 8
+[models.snapshot.files]
+main = {{ filename = "weights.safetensors", size = 4, sha256 = "{hash}" }}
+nested = {{ filename = "codec/weights.safetensors", size = 4, sha256 = "{hash}" }}
+"#
+    );
+    fs::write(&catalog, &extension)?;
+    let curl = root.join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+while [ "$1" != "-o" ]; do shift; done
+echo "$3" >> calls
+case "$3" in
+    https://example.invalid/pinned/small.gguf)
+        if [ ! -s "$2" ]; then head -c 2 old.gguf > "$2"; exit 18; fi
+        tail -c +3 old.gguf >> "$2" ;;
+    https://example.invalid/snapshot/*) printf test > "$2" ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700))?;
+    for id in ["qwen-voicedesign", "qwen-base-bf16", "unverified"] {
+        let out = command(&["models", "add", "other", "--download", id]).output()?;
+        assert!(!out.status.success());
+        let msg = String::from_utf8(out.stderr)?;
+        ensure!(
+            msg.contains("only inference") || msg.contains("unknown package"),
+            "{msg}"
+        );
+    }
+    assert!(!root.join("calls").exists());
+    let download = ["models", "download", "tiny"];
+    let model = home.join("models/catalog/tiny/small.gguf");
+    assert!(!command(&download).output()?.status.success());
+    assert!(!model.exists());
+    let downloaded = ok(&mut command(&download))?;
+    assert_eq!(
+        String::from_utf8(downloaded.stdout)?.trim(),
+        model.to_str().unwrap()
+    );
+    assert_eq!(fs::read(&model)?, weights);
+    ok(&mut command(&["models", "download", "snapshot"]))?;
+    let snapshot = home.join("models/catalog/snapshot/base");
+    assert_eq!(
+        fs::read(snapshot.join("codec/weights.safetensors"))?,
+        b"test"
+    );
+    assert_eq!(fs::read_to_string(&config)?, initial);
+    ok(&mut command(&[
+        "models",
+        "add",
+        "extra",
+        "--download",
+        "tiny",
+        "--prefix",
+        "x-",
+    ]))?;
+    let registered: Value =
+        serde_json::from_slice(&ok(&mut command(&["models", "inspect", "extra"]))?.stdout)?;
+    assert_eq!(registered["path"], model.to_str().unwrap());
+    assert_eq!(fs::read_to_string(root.join("calls"))?.lines().count(), 4);
+    fs::write(&model, b"edit")?;
+    assert!(!command(&download).output()?.status.success());
+    assert_eq!(fs::read(&model)?, b"edit");
+    fs::write(&catalog, "malformed")?;
+    assert!(!command(&["models", "catalog"]).output()?.status.success());
+    // Receipt validation and removal must not depend on the current catalog.
+    let removal = command(&["uninstall", "--remove-models", "--yes"]).output()?;
+    assert!(!removal.status.success());
+    assert!(!snapshot.join("codec/weights.safetensors").exists());
+    assert_eq!(fs::read(&model)?, b"edit");
     Ok(())
 }

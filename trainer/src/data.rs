@@ -1,6 +1,5 @@
 use crate::{codec, protocol::Job};
 use anyhow::{Context, Result, ensure};
-use std::path::Path;
 use tch::{Device, Tensor};
 use tokenizers::{
     Model, SplitDelimiterBehavior, Tokenizer,
@@ -18,12 +17,10 @@ pub struct Sample {
     pub codes: Tensor,
 }
 
-fn tokenizer(dir: &Path) -> Result<Tokenizer> {
-    let vocab = dir.join("vocab.json");
-    let merges = dir.join("merges.txt");
+fn tokenizer(job: &Job) -> Result<Tokenizer> {
     let model = BPE::from_file(
-        vocab.to_str().context("non-UTF8 vocab path")?,
-        merges.to_str().context("non-UTF8 merges path")?,
+        job.vocab.to_str().context("non-UTF8 vocab path")?,
+        job.merges.to_str().context("non-UTF8 merges path")?,
     )
     .build()
     .map_err(anyhow::Error::from_boxed)?;
@@ -49,9 +46,8 @@ fn tokenizer(dir: &Path) -> Result<Tokenizer> {
 }
 
 pub fn prepare(job: &Job, device: Device) -> Result<Vec<Sample>> {
-    let tokenizer = tokenizer(&job.checkpoint)?;
-    let path = job.checkpoint.join("speech_tokenizer/model.safetensors");
-    let weights = codec::load(&path, device)?;
+    let tokenizer = tokenizer(job)?;
+    let weights = codec::load(&job.codec, device)?;
     let mut samples = Vec::with_capacity(job.examples.len());
     for (i, example) in job.examples.iter().enumerate() {
         eprintln!("Encoding audio and text [{}/{}]", i + 1, job.examples.len());

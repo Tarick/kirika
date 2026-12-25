@@ -145,9 +145,7 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
             Kind::Binary => n.executable.clone(),
             Kind::Partial => unreachable!(),
             Kind::Marker => n.data.join("bin/.kirika-home"),
-            Kind::Model => new
-                .models_dir
-                .join(path.file_name().context("invalid weight filename")?),
+            Kind::Model => new.models_dir.join(path.strip_prefix(&old.models_dir)?),
             Kind::Personal | Kind::Lock => n.config.join(path.strip_prefix(&p.config)?),
             Kind::Log => n.logs.join(path.strip_prefix(&p.logs)?),
             Kind::Cache => n.cache.join(path.strip_prefix(&p.cache)?),
@@ -199,6 +197,14 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
     } else {
         None
     };
+    // Carry user additions across a home move without taking ownership.
+    let catalog = p.config.join("models.toml");
+    if home && !absent(&catalog)? {
+        let dest = new.paths.config.join("models.toml");
+        let snapshot = manifest::Entry::read(&catalog, Kind::Personal)?;
+        new.mkdir(dest.parent().unwrap())?;
+        copy(&catalog, &dest, &snapshot)?;
+    }
     for (src, dest, snapshot) in &copies {
         new.mkdir(dest.parent().unwrap())?;
         copy(src, dest, snapshot)?;
@@ -307,6 +313,9 @@ mod tests {
         fs::write(dataset.join("0001.wav"), b"recording")?;
         manifest::publish_import(staging.path(), &voices.join("demo"), Some(&mut m))?;
 
+        let catalog = p.config.join("models.toml");
+        fs::create_dir_all(&p.config)?;
+        fs::write(&catalog, "[models]")?;
         let dir = voices.join("demo/dataset");
         let rows = dir.join("train.jsonl");
         let edited = r#"{"audio":"0001.wav","text":"Corrected","ref_audio":"../reference.wav"}"#;
@@ -326,6 +335,10 @@ mod tests {
             },
         )?;
         assert!(!rows.exists());
+        assert_eq!(
+            fs::read(&catalog)?,
+            fs::read(dest.join("config/models.toml"))?
+        );
         let moved = dest.join("voices/demo/dataset");
         let rows = moved.join("train.jsonl");
         let m = Manifest::load(&Paths::at(Some(dest))?)?;
@@ -374,11 +387,13 @@ mod tests {
         }
         fs::copy("/bin/true", &p.executable)?;
         m.record(&p.executable, Kind::Binary)?;
-        let model = models.join(HIGGS_FILE);
+        let higgs = &crate::catalog::builtin("higgs").filename;
+        let kokoro = &crate::catalog::builtin("kokoro").filename;
+        let model = models.join(higgs);
         fs::write(&model, b"test weights")?;
         m.record(&model, Kind::Model)?;
         m.model = Some(model.clone());
-        let second = models.join(KOKORO_FILE);
+        let second = models.join(kokoro);
         fs::write(&second, b"kokoro weights")?;
         m.record(&second, Kind::Model)?;
         let config = p.config.join("config.toml");
@@ -399,7 +414,8 @@ mod tests {
         let p = weight_move_fixture(tmp.path())?;
         let dest = tmp.path().join("shared");
         fs::create_dir(&dest)?;
-        fs::write(dest.join(HIGGS_FILE), b"existing")?;
+        let higgs = &crate::catalog::builtin("higgs").filename;
+        fs::write(dest.join(higgs), b"existing")?;
         let options = Options {
             move_models: Some(dest.clone()),
             common: Common {
@@ -410,9 +426,9 @@ mod tests {
         };
         let err = relocate(&p, &options).unwrap_err();
         assert!(err.to_string().contains("destination exists"));
-        assert_eq!(fs::read(dest.join(HIGGS_FILE))?, b"existing");
+        assert_eq!(fs::read(dest.join(higgs))?, b"existing");
         assert_eq!(
-            fs::read(p.data.join("models").join(HIGGS_FILE))?,
+            fs::read(p.data.join("models").join(higgs))?,
             b"test weights"
         );
         Ok(())
@@ -425,6 +441,15 @@ mod tests {
         let models = p.data.join("models");
         let dest = tmp.path().join("shared");
         fs::create_dir(&dest)?;
+        let higgs = &crate::catalog::builtin("higgs").filename;
+        let kokoro = &crate::catalog::builtin("kokoro").filename;
+        let nested = Path::new("catalog/snapshot/base/codec/weights.safetensors");
+        let mut m = Manifest::load(&p)?;
+        let asset = models.join(nested);
+        m.mkdir(asset.parent().unwrap())?;
+        fs::write(&asset, b"codec")?;
+        m.record(&asset, Kind::Model)?;
+        m.save()?;
         fs::write(dest.join("other.gguf"), b"unrelated")?;
         let options = Options {
             move_models: Some(dest.clone()),
@@ -437,17 +462,19 @@ mod tests {
         relocate(&p, &options)?;
         let m = Manifest::load(&p)?;
         assert!(m.shared_model());
-        assert!(!models.join(HIGGS_FILE).exists() && !models.join(KOKORO_FILE).exists());
-        assert_eq!(fs::read(dest.join(KOKORO_FILE))?, b"kokoro weights");
-        assert_eq!(m.model, Some(dest.join(HIGGS_FILE)));
-        assert_eq!(fs::read(dest.join(HIGGS_FILE))?, b"test weights");
+        assert_eq!(fs::read(dest.join(nested))?, b"codec");
+        assert!(!asset.exists());
+        assert!(!models.join(higgs).exists() && !models.join(kokoro).exists());
+        assert_eq!(fs::read(dest.join(kokoro))?, b"kokoro weights");
+        assert_eq!(m.model, Some(dest.join(higgs)));
+        assert_eq!(fs::read(dest.join(higgs))?, b"test weights");
         assert_eq!(fs::read(dest.join("other.gguf"))?, b"unrelated");
         let config: toml::Value =
             toml::from_str(&fs::read_to_string(p.config.join("config.toml"))?)?;
-        assert_eq!(config["model"].as_str(), dest.join(HIGGS_FILE).to_str());
+        assert_eq!(config["model"].as_str(), dest.join(higgs).to_str());
         assert_eq!(
             config["models"][0]["path"].as_str(),
-            dest.join(KOKORO_FILE).to_str()
+            dest.join(kokoro).to_str()
         );
         Ok(())
     }

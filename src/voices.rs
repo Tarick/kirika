@@ -236,7 +236,7 @@ impl Library {
             }),
             Family::Higgs | Family::Qwen if discover => {
                 let root = xdg("XDG_DATA_HOME", ".local/share")?.join("voices");
-                if cfg.missing_legacy_reference()? {
+                if cfg.uses_catalog_without_reference()? {
                     return Self::references(cfg.model_family)?.discover(&root);
                 }
                 Self::load(&cfg.voice_dir, &root, cfg.model_family)

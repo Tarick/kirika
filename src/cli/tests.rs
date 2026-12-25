@@ -23,7 +23,9 @@ fn configuration_and_voice_generation_are_separate_commands() -> Result<()> {
         "setup local --configure-only --model m --speaker Vivian --voice test",
         "voices create demo",
         "voices create demo --designer qwen-voicedesign",
-        "voices create demo --designer qwen3-tts-1.7b-voicedesign",
+        "voices create demo --designer qwen3-tts-1.7b-voicedesign --description narrator",
+        "setup --model-family qwen3-tts-0.6b",
+        "models add demo --model local.gguf --model-family higgs",
     ] {
         assert!(parse(args).is_err(), "{args}");
     }
@@ -48,7 +50,7 @@ fn configuration_and_voice_generation_are_separate_commands() -> Result<()> {
         "voices create demo --designer higgs --seed 77",
         "voices create demo --designer higgs --emotions all",
         "voices create demo --description narrator",
-        "voices create demo --designer qwen3-tts-1.7b-voicedesign --description narrator",
+        "voices create demo --designer qwen-voicedesign --description narrator",
     ] {
         parse(args)?;
     }
@@ -92,6 +94,7 @@ fn local_import_and_inspection_require_the_voices_subcommand() {
         "voices import --emotions all --fill-missing --source . --language ja --backend cpu demo",
         "--backend gpu voices import demo --source . --fill-missing",
         "voices import demo --source . --higgs-model model.gguf --backend gpu --device auto",
+        "voices verify demo",
         "voices verify demo --base dir --synthesize hello --backend cpu",
         "voices inspect demo --json",
     ] {
@@ -124,6 +127,8 @@ fn report_commands_accept_one_output_override() -> Result<()> {
         "doctor local",
         #[cfg(feature = "server")]
         "models list",
+        #[cfg(feature = "server")]
+        "models catalog",
         #[cfg(feature = "server")]
         "models inspect custom",
         #[cfg(feature = "server")]
@@ -233,6 +238,8 @@ fn help_and_parsing_scope_shared_options_to_the_commands_that_use_them() {
         for command in [
             "shutdown",
             "models list",
+            "models catalog",
+            "models download",
             "models add",
             "models remove",
             "models inspect",
@@ -254,6 +261,9 @@ fn option_order_does_not_bypass_validation() -> Result<()> {
     parse("--token-file file speak --http hello")?;
     #[cfg(feature = "server")]
     {
+        parse("models catalog --json")?;
+        parse("models download qwen-base-bf16")?;
+        parse("models add demo --download user-defined")?;
         parse("models add demo --download qwen-custom-0.6b")?;
         parse("models add demo --download qwen-custom-1.7b --speaker-instructions")?;
         parse("voices export demo --register --alias trained")?;
@@ -278,7 +288,9 @@ fn option_order_does_not_bypass_validation() -> Result<()> {
         "voices train demo --register",
         "models add demo",
         "models add demo --model file --download kokoro",
-        "models add demo --download unverified",
+        "models download",
+        "models catalog --download kokoro",
+        "models download example --alias example",
         "models add demo --model file --speaker one --voice two",
         "notify --model demo hello",
         "--backend cpu setup --client",

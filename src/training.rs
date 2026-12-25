@@ -2,6 +2,7 @@
 mod encoder;
 mod protocol;
 mod weights;
+use crate::catalog::{checkpoint_file, checkpoint_files};
 pub(crate) use weights::Weights as SpeakerEncoder;
 
 use crate::{Family, private_dir, process, setup, speech, validate_text, voices, xdg};
@@ -43,7 +44,7 @@ struct Target {
     #[arg(value_parser = speech::voice_name)]
     name: String,
     /// Training model family.
-    #[arg(long, default_value = MODEL, value_parser = [MODEL, "qwen3-tts"])]
+    #[arg(long, default_value = MODEL, value_parser = [MODEL])]
     model: String,
     /// Fit a speaker embedding or fine-tune all talker weights using transcripts.
     #[arg(long, value_enum, default_value = "embedding")]
@@ -54,7 +55,7 @@ struct Target {
 pub struct Train {
     #[command(flatten)]
     target: Target,
-    /// Local Hugging Face Qwen3-TTS-12Hz-0.6B-Base directory (not a GGUF).
+    /// Local Qwen3-TTS 0.6B Base snapshot. Defaults to the qwen-base-bf16 package.
     #[arg(long)]
     base: Option<PathBuf>,
     /// Dataset passes for full training, or robust averaging iterations for embedding.
@@ -153,10 +154,10 @@ fn new_path(path: &Path) -> Result<()> {
 fn checkpoint(dir: &Path, name: &str) -> Result<()> {
     directory(dir)?;
     directory(&dir.join("speech_tokenizer"))?;
-    for file in crate::model::CHECKPOINT_FILES {
+    for file in checkpoint_files() {
         regular(&dir.join(file))?;
     }
-    let config: Value = serde_json::from_slice(&fs::read(dir.join("config.json"))?)?;
+    let config: Value = serde_json::from_slice(&fs::read(dir.join(checkpoint_file("config")))?)?;
     ensure!(
         config["tts_model_type"] == "custom_voice"
             && config["tts_model_size"] == "0b6"
@@ -220,17 +221,17 @@ pub async fn train(opts: Train) -> Result<()> {
     let count = clips.len();
     let base = match opts.base {
         Some(path) => path,
-        None => xdg("XDG_DATA_HOME", ".local/share")?.join("models/Qwen3-TTS-12Hz-0.6B-Base"),
+        None => setup::package_path("qwen-base-bf16")?,
     };
     let mut config: Value = serde_json::from_slice(
-        &fs::read(base.join("config.json"))
-            .context("supply --base PATH to a local Qwen3-TTS-12Hz-0.6B-Base snapshot")?,
+        &fs::read(base.join(checkpoint_file("config")))
+            .context("run kirika models download qwen-base-bf16 or supply --base PATH to a local Qwen3-TTS 0.6B Base snapshot")?,
     )?;
     ensure!(
         config["tts_model_type"] == "base" && config["tts_model_size"] == "0b6",
-        "expected Qwen3-TTS-12Hz-0.6B-Base"
+        "expected Qwen3-TTS 0.6B Base"
     );
-    for file in crate::model::CHECKPOINT_FILES {
+    for file in checkpoint_files() {
         ensure!(
             base.join(file).is_file(),
             "incomplete Base snapshot, missing {file}"
@@ -246,7 +247,7 @@ pub async fn train(opts: Train) -> Result<()> {
         .tempdir_in(&parent)?;
     let output = stage.path().join("checkpoint");
     private_dir(&output)?;
-    let weights = weights::Weights::open(&base.join("model.safetensors"))?;
+    let weights = weights::Weights::open(&base.join(checkpoint_file("weights")))?;
     let speaker = match method {
         Method::Full => weights.encode(&voice.join("reference.wav"))?,
         Method::Embedding => {
@@ -267,11 +268,14 @@ pub async fn train(opts: Train) -> Result<()> {
     let id = name.to_ascii_lowercase();
     config["talker_config"]["spk_id"] = json!({&id:weights::SLOT});
     config["talker_config"]["spk_is_dialect"] = json!({&id:false});
-    fs::write(output.join("config.json"), serde_json::to_vec(&config)?)?;
-    weights.save(&output.join("model.safetensors"), &speaker)?;
+    fs::write(
+        output.join(checkpoint_file("config")),
+        serde_json::to_vec(&config)?,
+    )?;
+    weights.save(&output.join(checkpoint_file("weights")), &speaker)?;
     private_dir(&output.join("speech_tokenizer"))?;
-    for &file in crate::model::CHECKPOINT_FILES {
-        if !matches!(file, "config.json" | "model.safetensors") {
+    for file in checkpoint_files() {
+        if file != checkpoint_file("config") && file != checkpoint_file("weights") {
             fs::copy(base.join(file), output.join(file))?;
         }
         fs::set_permissions(output.join(file), fs::Permissions::from_mode(0o600))?;
@@ -280,7 +284,11 @@ pub async fn train(opts: Train) -> Result<()> {
     if method == Method::Full {
         let device = opts.train_device.as_deref().unwrap_or("cpu");
         let job = Job {
-            checkpoint: output.clone(),
+            weights: output.join(checkpoint_file("weights")),
+            codec: output.join(checkpoint_file("codec")),
+            vocab: output.join(checkpoint_file("vocab")),
+            merges: output.join(checkpoint_file("merges")),
+            result: output.join(&crate::catalog::BUILTIN.training_result),
             examples: clips,
             epochs: opts.epochs,
             learning_rate,
@@ -333,12 +341,10 @@ async fn fine_tune(trainer: &Path, job: &Job) -> Result<Report> {
         report.steps == job.epochs as u64 * job.examples.len() as u64,
         "incomplete training run"
     );
-    let result = job.checkpoint.join("trained.safetensors");
-    regular(&result)?;
-    let original = job.checkpoint.join("model.safetensors");
-    weights::Weights::open(&original)?.verify_update(&result)?;
-    fs::set_permissions(&result, fs::Permissions::from_mode(0o600))?;
-    fs::rename(result, original)?;
+    regular(&job.result)?;
+    weights::Weights::open(&job.weights)?.verify_update(&job.result)?;
+    fs::set_permissions(&job.result, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&job.result, &job.weights)?;
     Ok(report)
 }
 
@@ -350,12 +356,13 @@ pub async fn export(opts: Export) -> Result<()> {
     directory(&root)?;
     let input = root.join("checkpoint");
     checkpoint(&input, &name)?;
-    let dest = root.join(format!("model-{}.gguf", opts.quant));
+    let filename = &crate::catalog::BUILTIN.exports[&opts.quant];
+    let dest = root.join(filename);
     new_path(&dest)?;
     let stage = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(&root)?;
-    let output = stage.path().join("model.gguf");
+    let output = stage.path().join(filename);
     let converter = match opts.converter {
         Some(path) => path,
         None => {
@@ -374,12 +381,12 @@ pub async fn export(opts: Export) -> Result<()> {
         .arg("--input")
         .arg(format!(
             "model_weights={}",
-            input.join("model.safetensors").display()
+            input.join(checkpoint_file("weights")).display()
         ))
         .arg("--input")
         .arg(format!(
             "speech_tokenizer_weights={}",
-            input.join("speech_tokenizer/model.safetensors").display()
+            input.join(checkpoint_file("codec")).display()
         ))
         .args(["--type", &opts.quant, "--output"])
         .arg(&output)
@@ -391,7 +398,7 @@ pub async fn export(opts: Export) -> Result<()> {
     ensure!(status.success(), "GGUF conversion failed ({status})");
     regular(&output)?;
     ensure!(
-        Family::detect(&output)? == Some(Family::Qwen),
+        Family::detect(&output)? == Family::Qwen,
         "converter did not produce a tagged Qwen GGUF"
     );
     fs::set_permissions(&output, fs::Permissions::from_mode(0o600))?;

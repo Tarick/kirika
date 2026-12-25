@@ -24,10 +24,9 @@ fn array<'a>(data: &'a [u8], key: &str, kind: u32) -> Result<Option<(usize, &'a 
     Ok(Some((number(&mut rest)?, rest)))
 }
 
-fn config(data: &[u8]) -> Result<Option<&[u8]>> {
-    let Some((count, mut names)) = array(data, "audiocpp.embedded_files.names", 8)? else {
-        return Ok(None);
-    };
+fn config(data: &[u8]) -> Result<&[u8]> {
+    let (count, mut names) =
+        array(data, "audiocpp.embedded_files.names", 8)?.context("missing embedded file table")?;
     ensure!(count <= 4096, "too many embedded files");
     let mut index = None;
     for i in 0..count {
@@ -35,12 +34,12 @@ fn config(data: &[u8]) -> Result<Option<&[u8]>> {
         let (name, rest) = names
             .split_at_checked(len)
             .context("invalid embedded file name")?;
-        if name == b"config.json" {
+        if name == crate::catalog::checkpoint_file("config").as_bytes() {
             ensure!(index.replace(i).is_none(), "duplicate embedded config");
         }
         names = rest;
     }
-    let Some(i) = index else { return Ok(None) };
+    let i = index.context("missing embedded Qwen configuration")?;
     let (n, offsets) =
         array(data, "audiocpp.embedded_files.offsets", 10)?.context("missing embedded offsets")?;
     ensure!(n == count + 1, "invalid embedded offset count");
@@ -53,15 +52,12 @@ fn config(data: &[u8]) -> Result<Option<&[u8]>> {
         start < end && end <= size && end - start <= 1024 * 1024,
         "invalid embedded config range"
     );
-    Ok(Some(
-        bytes
-            .get(start..end)
-            .context("embedded config outside bounded metadata")?,
-    ))
+    bytes
+        .get(start..end)
+        .context("embedded config outside bounded metadata")
 }
 
-/// None means an older layout, an empty list means a known Base checkpoint.
-pub(crate) fn speakers(path: &Path) -> Result<Option<Vec<String>>> {
+fn read(path: &Path) -> Result<serde_json::Value> {
     let mut data = Vec::new();
     let file = std::fs::File::options()
         .read(true)
@@ -69,23 +65,30 @@ pub(crate) fn speakers(path: &Path) -> Result<Option<Vec<String>>> {
         .open(path)?;
     ensure!(file.metadata()?.is_file(), "expected a regular model file");
     file.take(8 * 1024 * 1024).read_to_end(&mut data)?;
-    parse(&data)
+    ensure!(data.starts_with(b"GGUF"), "expected Qwen GGUF");
+    serde_json::from_slice(config(&data)?).context("invalid embedded Qwen config")
 }
 
-fn parse(data: &[u8]) -> Result<Option<Vec<String>>> {
-    if !data.starts_with(b"GGUF") {
-        return Ok(None);
-    }
-    let Some(bytes) = config(data)? else {
-        return Ok(None);
-    };
-    let json: serde_json::Value =
-        serde_json::from_slice(bytes).context("invalid embedded Qwen config")?;
+pub fn check_instructions(path: &Path, expected: &str) -> Result<()> {
+    let json = read(path)?;
+    ensure!(
+        json["tts_model_type"] == expected,
+        "expected Qwen {expected}"
+    );
+    ensure!(
+        json["tts_model_size"] == "1b7",
+        "Qwen instruction control requires a 1.7B checkpoint"
+    );
+    Ok(())
+}
+
+pub fn speakers(path: &Path) -> Result<Vec<String>> {
+    let json = read(path)?;
     match json["tts_model_type"].as_str() {
-        Some("base") => return Ok(Some(vec![])),
+        Some("base") => return Ok(vec![]),
         Some("custom_voice") => (),
         Some(kind) => bail!("Qwen {kind} cannot be registered for notification speech"),
-        None => return Ok(None),
+        None => bail!("missing Qwen model type"),
     }
     let ids: BTreeMap<String, u32> =
         serde::Deserialize::deserialize(&json["talker_config"]["spk_id"])
@@ -103,5 +106,5 @@ fn parse(data: &[u8]) -> Result<Option<Vec<String>>> {
         names.windows(2).all(|pair| pair[0] != pair[1]),
         "duplicate Qwen speaker"
     );
-    Ok(Some(names))
+    Ok(names)
 }

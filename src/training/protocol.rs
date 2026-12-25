@@ -10,7 +10,11 @@ pub struct Example {
 
 #[derive(Deserialize, Serialize)]
 pub struct Job {
-    pub checkpoint: PathBuf,
+    pub weights: PathBuf,
+    pub codec: PathBuf,
+    pub vocab: PathBuf,
+    pub merges: PathBuf,
+    pub result: PathBuf,
     pub examples: Vec<Example>,
     pub epochs: u32,
     pub learning_rate: f64,

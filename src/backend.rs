@@ -405,6 +405,7 @@ pub(crate) mod tests {
             engine = "/shared"
             cuda_engine = "/cuda"
             voice_dir = "/voice"
+            model_family = "higgs"
             model = "/model"
         "#,
         )?;

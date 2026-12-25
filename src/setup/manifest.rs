@@ -222,12 +222,14 @@ pub(super) fn dataset_or_training_file(path: &Path) -> bool {
     else {
         return false;
     };
-    matches!(
-        file,
-        "manifest.json" | "model-q8_0.gguf" | "model-q4_k.gguf" | "model-f16.gguf"
-    ) || file
-        .strip_prefix("checkpoint/")
-        .is_some_and(|f| crate::model::CHECKPOINT_FILES.contains(&f))
+    file == "manifest.json"
+        || crate::catalog::BUILTIN
+            .exports
+            .values()
+            .any(|name| name == file)
+        || file
+            .strip_prefix("checkpoint/")
+            .is_some_and(|f| crate::catalog::checkpoint_files().any(|file| file == f))
 }
 
 impl Manifest {
@@ -318,8 +320,6 @@ impl Manifest {
         Ok(dir)
     }
 
-    // Legacy partials have no archive digest. Recognize them for cleanup, but
-    // only resume a transfer whose name includes the expected SHA-256.
     pub fn worker_archive_key<'a>(&self, path: &'a Path) -> Option<&'a str> {
         if path.parent()? != self.paths.cache.join("downloads") {
             return None;
@@ -330,13 +330,9 @@ impl Manifest {
             .strip_prefix(&self.installation_id)?
             .strip_prefix('-')?
             .strip_suffix(".part")?;
-        let key = match suffix.split_once('-') {
-            Some((key, sha)) if sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                key
-            }
-            _ => suffix,
-        };
-        matches!(key, "cuda" | "cudart" | "vulkan" | "nccl").then_some(key)
+        let (key, sha) = suffix.split_once('-')?;
+        (crate::catalog::valid_digest(sha) && matches!(key, "cuda" | "cudart" | "vulkan" | "nccl"))
+            .then_some(key)
     }
 
     fn allowed(&self, path: &Path, kind: Kind) -> Result<bool> {
@@ -346,27 +342,14 @@ impl Manifest {
         let p = &self.paths;
         Ok(match kind {
             Kind::Partial => {
-                path == self
-                    .models_dir
-                    .join(format!(".kirika-{}.part", self.installation_id))
-                    || path
-                        == self
-                            .models_dir
-                            .join(format!(".kirika-{}-kokoro.part", self.installation_id))
-                    || path
-                        == self.models_dir.join(format!(
-                            ".kirika-{}-multilingual.part",
-                            self.installation_id
-                        ))
-                    || path
-                        == self
-                            .models_dir
-                            .join(format!(".kirika-{}-qwen.part", self.installation_id))
-                    || ["custom-small", "custom-large"].iter().any(|tag| {
-                        path == self
-                            .models_dir
-                            .join(format!(".kirika-{}-{tag}.part", self.installation_id))
-                    })
+                let model_partial = path.parent() == Some(&self.models_dir)
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| n.strip_prefix(&format!(".kirika-{}-", self.installation_id)))
+                        .and_then(|n| n.strip_suffix(".part"))
+                        .is_some_and(crate::catalog::valid_digest);
+                model_partial
                     || self.worker_archive_key(path).is_some()
                     || path
                         == p.cache
@@ -385,16 +368,9 @@ impl Manifest {
             Kind::Service => !self.portable && path == unit()?,
             Kind::Worker => path.starts_with(p.data.join("engines")),
             Kind::Import => path.starts_with(p.data.join("import")),
-            Kind::Model => [
-                HIGGS_FILE,
-                KOKORO_FILE,
-                MULTILINGUAL_FILE,
-                QWEN_FILE,
-                crate::model::CUSTOM_SMALL,
-                crate::model::CUSTOM_LARGE,
-            ]
-            .iter()
-            .any(|file| path == self.models_dir.join(file)),
+            Kind::Model => path
+                .strip_prefix(&self.models_dir)
+                .is_ok_and(crate::catalog::managed_path),
             Kind::Cache => {
                 path.starts_with(p.cache.join("errors"))
                     && path.extension().is_some_and(|v| v == "wav")

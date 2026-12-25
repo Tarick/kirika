@@ -4,7 +4,7 @@ use super::{Manifest, Options, desktop, prompt, variable};
 use crate::{
     Config, Family,
     backend::{Mode, Runtime},
-    language, model,
+    catalog, language, model,
 };
 use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
@@ -15,7 +15,7 @@ pub enum Choice {
     Auto,
     Higgs,
     Kokoro,
-    #[value(name = "qwen3-tts", alias = "qwen3-tts-0.6b")]
+    #[value(name = "qwen3-tts")]
     Qwen,
 }
 
@@ -33,7 +33,7 @@ impl Choice {
 pub struct Plan {
     pub interactive: bool,
     pub cfg: Config,
-    pub spec: &'static model::Model,
+    pub spec: &'static catalog::Package,
     pub selected: Option<PathBuf>,
     pub recommended: bool,
 }
@@ -166,7 +166,7 @@ fn host_memory() -> Option<u64> {
 
 fn preview(
     family: Family,
-    spec: &model::Model,
+    spec: &catalog::Package,
     recommended: bool,
     requested: Mode,
     effective: &Result<Mode>,
@@ -270,33 +270,6 @@ fn ask_voices(cfg: &mut Config) -> Result<()> {
     Ok(())
 }
 
-fn recorded_family(m: &Manifest, choice: Option<Choice>) -> Result<Option<Family>> {
-    let Some(path) = &m.model else {
-        return Ok(None);
-    };
-    if path.is_file()
-        && let Some(family) = Family::detect(path)?
-    {
-        return Ok(Some(family));
-    }
-    // Legacy receipts lack a family. Only infer one for known catalog names.
-    let family = m
-        .model_family
-        .or_else(|| match path.file_name()?.to_str()? {
-            model::KOKORO_FILE | model::MULTILINGUAL_FILE => Some(Family::Kokoro),
-            model::HIGGS_FILE => Some(Family::Higgs),
-            model::QWEN_FILE => Some(Family::Qwen),
-            _ => None,
-        })
-        .or_else(|| choice.and_then(Choice::family));
-    ensure!(
-        family.is_some() || matches!(choice, Some(Choice::Auto)),
-        "cannot determine the model family for {}. Run setup with --model-family higgs or --model-family kokoro",
-        path.display()
-    );
-    Ok(family)
-}
-
 pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
     let saved = desktop::saved(&m.paths.config)?;
     let saved_family = saved.as_ref().map(|c| c.model_family);
@@ -323,7 +296,7 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
     });
     let detected = if let Some(path) = external.as_deref() {
         crate::doctor::model_file(path)?;
-        Family::detect(path)?
+        Some(Family::detect(path)?)
     } else {
         None
     };
@@ -341,11 +314,7 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
     };
     let new_directory = (o.common.models_dir.is_some() || variable("KIRIKA_MODELS_DIR").is_some())
         && previous.and_then(|p| p.parent()) != Some(&m.models_dir);
-    let prior_family = if saved_family.is_some() || external.is_some() || new_directory {
-        saved_family
-    } else {
-        recorded_family(m, choice)?
-    };
+    let prior_family = saved_family.or(m.model_family);
     let ram = host_memory();
     loop {
         cfg.backend = prior_backend;
@@ -383,8 +352,10 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
                 m.model.clone()
             }
         });
-        let mut spec = family.spec();
+        let mut spec = family.package();
+        let multilingual = catalog::builtin("kokoro-multilingual");
         if family == Family::Kokoro {
+            let compact = &spec.filename;
             let resources = selected
                 .as_deref()
                 .filter(|p| p.is_file())
@@ -394,11 +365,11 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
             if cfg.needs_japanese() {
                 if resources == Some(false)
                     || (external.is_none()
-                        && selected.as_ref() == Some(&m.models_dir.join(model::KOKORO_FILE))
+                        && selected.as_ref() == Some(&m.models_dir.join(compact))
                         && resources.is_none())
                     || selected
                         .as_deref()
-                        .is_some_and(|p| !p.exists() && p.ends_with(model::KOKORO_FILE))
+                        .is_some_and(|p| !p.exists() && p.ends_with(compact))
                 {
                     ensure!(
                         external.is_none(),
@@ -406,16 +377,16 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
                     );
                     selected = None;
                 }
-                spec = &model::MULTILINGUAL;
+                spec = multilingual;
             } else if resources == Some(true)
                 || selected
                     .as_deref()
-                    .is_some_and(|p| p.ends_with(model::MULTILINGUAL_FILE))
+                    .is_some_and(|p| p.ends_with(&multilingual.filename))
                 || (selected.is_none()
-                    && !m.models_dir.join(model::KOKORO_FILE).exists()
-                    && m.models_dir.join(model::MULTILINGUAL_FILE).is_file())
+                    && !m.models_dir.join(compact).exists()
+                    && m.models_dir.join(&multilingual.filename).is_file())
             {
-                spec = &model::MULTILINGUAL;
+                spec = multilingual;
             }
         }
         let effective = cfg.backend.effective(family, cfg.device.as_deref());
@@ -430,7 +401,7 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
         );
         eprintln!("Languages   {}", cfg.languages.join(", "));
         if family == Family::Kokoro {
-            language::advise_espeak(spec.file == model::MULTILINGUAL_FILE);
+            language::advise_espeak(spec.filename == multilingual.filename);
             for tag in &cfg.languages {
                 if let Ok(id) = cfg.voice_for(tag) {
                     eprintln!("Voice       {tag} → {id}");
@@ -519,7 +490,7 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
         }
         if family == Family::Qwen
             && cfg.qwen_speaker.is_none()
-            && !cfg.missing_legacy_reference()?
+            && !cfg.uses_catalog_without_reference()?
         {
             crate::voices::Reference::load(&cfg.voice_dir)
                 .context("Qwen3 Base needs a reference. Run kirika voices import NAME --source PATH, then setup --model-family qwen3-tts --voice NAME")?;
@@ -544,18 +515,15 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
                 "Warning: less than 2 GiB RAM available. Close other applications before synthesis."
             );
         }
-        if let Some(path) = external.as_deref() {
+        if let Some(detected) = detected {
             ensure!(
-                detected.is_some()
-                    || choice.and_then(Choice::family).is_some()
-                    || path == cfg.model,
-                "unrecognized GGUF metadata. Specify --model-family higgs, kokoro or qwen3-tts"
+                family == detected,
+                "model family does not match the supplied GGUF"
             );
-            family.check(path)?;
         }
         let path = selected
             .clone()
-            .unwrap_or_else(|| m.models_dir.join(spec.file));
+            .unwrap_or_else(|| m.models_dir.join(&spec.filename));
         if path.is_file() {
             eprintln!("Using       {}", path.display());
         } else {
@@ -578,23 +546,6 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn legacy_external_weights_need_a_known_family() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut m = Manifest::fresh(crate::paths::Paths::at(Some(dir.path().into()))?)?;
-        let path = dir.path().join("custom.gguf");
-        fs::write(&path, b"GGUF")?;
-        m.model = Some(path);
-        assert!(recorded_family(&m, None).is_err());
-        assert_eq!(
-            recorded_family(&m, Some(Choice::Kokoro))?,
-            Some(Family::Kokoro)
-        );
-        m.model_family = Some(Family::Kokoro);
-        assert_eq!(recorded_family(&m, None)?, Some(Family::Kokoro));
-        Ok(())
-    }
-
     #[test]
     fn recommend_by_dedicated_capacity_and_availability() {
         for (total, free) in [
@@ -666,7 +617,7 @@ mod tests {
         };
         let plan = run(&["--add-language", "es"]).await?;
         assert_eq!(plan.selected.as_ref(), Some(&compact));
-        assert_eq!(plan.spec.file, model::KOKORO_FILE);
+        assert_eq!(&plan.spec.filename, &Family::Kokoro.package().filename);
         assert!(
             run(&[
                 "--add-language",
@@ -685,7 +636,10 @@ mod tests {
         if language::check_mecab_download().is_ok() {
             let plan = run(&["--add-language", "ja"]).await?;
             assert!(plan.selected.is_none());
-            assert_eq!(plan.spec.file, model::MULTILINGUAL_FILE);
+            assert_eq!(
+                &plan.spec.filename,
+                &catalog::builtin("kokoro-multilingual").filename
+            );
             assert_eq!(plan.cfg.backend, Mode::Cpu);
             assert_eq!(plan.cfg.kokoro_voice, "af_bella");
             assert_eq!(plan.cfg.languages, ["en-us", "ja"]);

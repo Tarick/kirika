@@ -67,7 +67,7 @@ pub(crate) enum Action {
     /// Install a new release from GitHub.
     Update,
     #[cfg(feature = "server")]
-    /// Manage additional models and their public voice names. Stop serve before changes.
+    /// Browse and download packages. Stop serve before changing registrations.
     #[command(subcommand)]
     Models(ModelCommand),
     #[cfg(feature = "server")]

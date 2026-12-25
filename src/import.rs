@@ -284,11 +284,12 @@ fn write_pair(dir: &Path, clip: &Candidate) -> Result<()> {
 }
 
 pub(crate) fn tools_installed(tools: &Path) -> bool {
+    let assets = &crate::catalog::BUILTIN.import;
     [
         model::RUNTIME,
-        "model.int8.onnx",
-        "tokens.txt",
-        "silero-v5.onnx",
+        &assets["recognizer"],
+        &assets["tokens"],
+        &assets["vad"],
     ]
     .iter()
     .all(|file| tools.join(file).is_file())

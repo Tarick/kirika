@@ -1,6 +1,6 @@
 use super::*;
 use crate::cli::{Format, ModelCommand as Command, output};
-use crate::{cli::Inference, setup, worker_lock, xdg};
+use crate::{catalog, cli::Inference, setup, worker_lock, xdg};
 use anyhow::bail;
 use serde_json::json;
 use std::{fs, path::Path};
@@ -82,8 +82,49 @@ impl ModelInfo<'_> {
     }
 }
 
+fn package(id: &str) -> Result<catalog::Package> {
+    catalog::load()?
+        .remove(id)
+        .with_context(|| format!("unknown package {id:?}, see kirika models catalog"))
+}
+
 pub fn run(command: Command) -> Result<()> {
     match command {
+        Command::Catalog(output) => {
+            let packages = catalog::load()?;
+            let format = output.format();
+            if format == Format::Plain {
+                let rows = packages
+                    .iter()
+                    .map(|(id, p)| {
+                        [
+                            id.clone(),
+                            output::family_name(p.family.spec().id).into(),
+                            match p.purpose {
+                                catalog::Purpose::Design => "design",
+                                catalog::Purpose::Inference => "inference",
+                                catalog::Purpose::Training => "training",
+                            }
+                            .into(),
+                            p.size.div_ceil(1_000_000).to_string(),
+                            p.description.clone(),
+                        ]
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    output::table(["PACKAGE", "FAMILY", "PURPOSE", "MB", "DESCRIPTION"], rows)
+                );
+            } else {
+                format.print(&json!({"models": packages}));
+            }
+            Ok(())
+        }
+        Command::Download { package: id } => {
+            let path = setup::download_model(&id, &package(&id)?)?;
+            println!("{}", path.display());
+            Ok(())
+        }
         Command::List(output) | Command::Inspect { output, .. } => {
             let registry = local_registry()?;
             let format = output.format();
@@ -163,7 +204,6 @@ pub fn run(command: Command) -> Result<()> {
             id,
             model,
             download,
-            model_family,
             speaker,
             voice,
             speaker_instructions,
@@ -187,19 +227,22 @@ pub fn run(command: Command) -> Result<()> {
                     "duplicate alias for {from}"
                 );
             }
-            let path = match (model, download) {
-                (Some(path), None) => path.canonicalize().context("resolve model path")?,
-                (None, Some(package)) => setup::download_model(package)?,
+            let (path, family) = match (model, download) {
+                (Some(path), None) => {
+                    let path = path.canonicalize().context("resolve model path")?;
+                    let family = Family::detect(&path)?;
+                    (path, family)
+                }
+                (None, Some(id)) => {
+                    let spec = package(&id)?;
+                    ensure!(
+                        spec.purpose == catalog::Purpose::Inference,
+                        "only inference packages can be registered, use kirika models download {id}"
+                    );
+                    (setup::download_model(&id, &spec)?, spec.family)
+                }
                 _ => bail!("choose either --model or --download"),
             };
-            ensure!(path.is_file(), "expected a regular model file");
-            let family = Family::detect(&path)?
-                .or(model_family)
-                .context("cannot detect family, supply --model-family")?;
-            ensure!(
-                model_family.is_none_or(|f| f == family),
-                "incorrect --model-family"
-            );
             add(
                 &dir,
                 cfg,

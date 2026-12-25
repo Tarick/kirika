@@ -2,13 +2,12 @@ use super::*;
 use crate::{
     Config, Family,
     backend::{Mode, Runtime},
-    language, model,
+    catalog, language,
 };
 use std::os::unix::fs::MetadataExt;
 
 const AUDIO_TAG: &str = "v0.9.9";
 const WORKER_VERSION: &str = ".audio.cpp-version";
-const WEIGHTS: &str = "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/3992b70f14da9eea86d85097c0105619177096c2";
 
 fn space(dir: &Path, needed: u64) -> Result<()> {
     let stat = rustix::fs::statvfs(dir)?;
@@ -62,34 +61,38 @@ fn download(m: &mut Manifest, path: &Path, url: &str, expected: &str, size: u64)
     if size != 0 {
         space(path.parent().unwrap(), size.saturating_sub(meta.len()))?;
     }
+    let mut curl = Command::new("curl");
+    curl.arg("-q");
+    if size > 0 {
+        curl.arg("--max-filesize").arg(size.to_string());
+    }
     let result = checked(
-        Command::new("curl")
-            .args([
-                "-q",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "-fL",
-                "--retry",
-                "4",
-                "--retry-all-errors",
-                "--connect-timeout",
-                "30",
-                "--speed-limit",
-                "2048",
-                "--speed-time",
-                "60",
-                "-C",
-                "-",
-                "-o",
-            ])
-            .arg(path)
-            .arg(url),
+        curl.args([
+            "--globoff",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "-fL",
+            "--retry",
+            "4",
+            "--retry-all-errors",
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "2048",
+            "--speed-time",
+            "60",
+            "-C",
+            "-",
+            "-o",
+        ])
+        .arg(path)
+        .arg(url),
     )
     .with_context(|| {
         format!(
-            "download interrupted, rerun setup to resume {}",
+            "download interrupted, rerun the command to resume {}",
             path.display()
         )
     });
@@ -361,7 +364,13 @@ fn importer(m: &mut Manifest) -> Result<()> {
     let dest = m.paths.data.join("import");
     let managed = m.files.values().any(|e| e.kind == Kind::Import);
     // The standalone setup-import.sh also installs here. Never adopt its files.
-    if (!managed || ready(m, &dest, "model.int8.onnx", Kind::Import)?)
+    if (!managed
+        || ready(
+            m,
+            &dest,
+            &catalog::BUILTIN.import["recognizer"],
+            Kind::Import,
+        )?)
         && crate::import::tools_installed(&dest)
     {
         eprintln!("Reusing voice import tools in {}", dest.display());
@@ -376,7 +385,7 @@ fn importer(m: &mut Manifest) -> Result<()> {
     for (path, entry) in &m.files {
         if entry.kind == Kind::Import
             && path.parent() == Some(&dest)
-            && (path.ends_with("silero-v5.onnx")
+            && (path.ends_with(&catalog::BUILTIN.import["vad"])
                 || matches!(
                     path.extension().and_then(|s| s.to_str()),
                     Some("tgz" | "bz2")
@@ -392,7 +401,8 @@ fn importer(m: &mut Manifest) -> Result<()> {
             .arg("-c")
             .arg(include_str!("../../scripts/setup-import.sh"))
             .arg("setup-import.sh")
-            .arg(stage.path()),
+            .arg(stage.path())
+            .arg(include_str!("../../models.toml")),
     )?;
     publish(m, stage.path(), &dest, Kind::Import)
 }
@@ -445,58 +455,18 @@ fn mecab(m: &mut Manifest) -> Result<()> {
     m.save()
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum Download {
-    Kokoro,
-    KokoroMultilingual,
-    Higgs,
-    QwenBase,
-    #[value(name = "qwen-custom-0.6b")]
-    CustomSmall,
-    #[value(name = "qwen-custom-1.7b")]
-    CustomLarge,
-}
-
-pub fn download_model(package: Download) -> Result<PathBuf> {
+pub fn download_model(id: &str, spec: &catalog::Package) -> Result<PathBuf> {
     let (_guard, mut m) =
         manifest::tracked_installation()?.context("managed downloads require kirika setup")?;
-    let (family, spec) = match package {
-        Download::Kokoro => (Family::Kokoro, *Family::Kokoro.spec()),
-        Download::KokoroMultilingual => (Family::Kokoro, model::MULTILINGUAL),
-        Download::Higgs => (Family::Higgs, *Family::Higgs.spec()),
-        Download::QwenBase => (Family::Qwen, *Family::Qwen.spec()),
-        Download::CustomSmall => (
-            Family::Qwen,
-            model::Model {
-                file: model::CUSTOM_SMALL,
-                directory: "Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF",
-                size: 1_710_439_392,
-                sha256: "7ab6102b0192cc140473334ff69eaabb862b78e3472ee824419092f21859416d",
-                description: "Qwen3-TTS 0.6B CustomVoice Q8",
-                license: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
-                ..*Family::Qwen.spec()
-            },
-        ),
-        Download::CustomLarge => (
-            Family::Qwen,
-            model::Model {
-                file: model::CUSTOM_LARGE,
-                directory: "Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF",
-                size: 2_817_055_200,
-                sha256: "c8ac3f94b6e73f137c0e7ecc9270bc8faec7a476ff799b87e48844d1d0987ac3",
-                description: "Qwen3-TTS 1.7B CustomVoice Q8",
-                license: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
-                ..*Family::Qwen.spec()
-            },
-        ),
-    };
-    eprintln!(
-        "{} • {} MiB • {}",
-        spec.description,
-        spec.size >> 20,
-        spec.license
-    );
-    weights(&mut m, None, family, &spec)
+    let mut root = m.models_dir.clone();
+    if !catalog::BUILTIN.models.contains_key(id) {
+        root = root.join("catalog").join(id);
+    }
+    eprintln!("{id} • {} MiB", spec.size.div_ceil(1 << 20));
+    if !spec.license.is_empty() {
+        eprintln!("{}", spec.license);
+    }
+    install_package(&mut m, &root, spec)
 }
 
 pub fn ensure_worker_family(cfg: &Config, family: Family) -> Result<()> {
@@ -528,12 +498,11 @@ fn weights(
     m: &mut Manifest,
     selected: Option<PathBuf>,
     family: Family,
-    spec: &model::Model,
+    spec: &catalog::Package,
 ) -> Result<PathBuf> {
     let dir = m.models_dir.clone();
-    let path = dir.join(spec.file);
     if let Some(existing) = selected
-        && (existing != path || !absent(&existing)?)
+        && (existing != dir.join(&spec.filename) || !absent(&existing)?)
     {
         crate::doctor::model_file(&existing)?;
         family.check(&existing)?;
@@ -542,52 +511,57 @@ fn weights(
         }
         return Ok(existing.canonicalize()?);
     }
-    m.mkdir(&dir)?;
-    if !absent(&path)? {
+    install_package(m, &dir, spec)
+}
+
+fn install_package(m: &mut Manifest, root: &Path, spec: &catalog::Package) -> Result<PathBuf> {
+    let path = root.join(&spec.filename);
+    if spec.files.is_empty() {
+        install_asset(
+            m,
+            &path,
+            &format!("{}/{}", spec.source, spec.filename),
+            &spec.sha256,
+            spec.size,
+        )?;
+    } else {
+        for file in spec.files.values() {
+            install_asset(
+                m,
+                &path.join(&file.filename),
+                &format!("{}/{}", spec.source, file.filename),
+                &file.sha256,
+                file.size,
+            )?;
+        }
+    }
+    Ok(path)
+}
+
+fn install_asset(m: &mut Manifest, path: &Path, url: &str, sha256: &str, size: u64) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    m.mkdir(path.parent().context("missing model directory")?)?;
+    if !absent(path)? {
         ensure!(
-            hash(&path)? == spec.sha256,
+            path.symlink_metadata()?.len() == size && hash(path)? == sha256,
             "{} does not match the pinned weights, refusing to overwrite",
             path.display()
         );
-    } else {
-        // Preserve the old Higgs partial path so interrupted upgrades resume safely.
-        let (repository, suffix) = match spec.file {
-            model::CUSTOM_SMALL => (
-                "https://huggingface.co/estebanstifli/audio.cpp-gguf/resolve/ebba44113306dc996012876fda7ea0f0bd21b8f0",
-                "-custom-small",
-            ),
-            model::CUSTOM_LARGE => (
-                "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/b0cc520b36ebcf0434a97184224a670677379895",
-                "-custom-large",
-            ),
-            _ => (
-                WEIGHTS,
-                if spec.file == MULTILINGUAL_FILE {
-                    "-multilingual"
-                } else if family == Family::Kokoro {
-                    "-kokoro"
-                } else if family == Family::Qwen {
-                    "-qwen"
-                } else {
-                    ""
-                },
-            ),
-        };
-        let part = dir.join(format!(".kirika-{}{suffix}.part", m.installation_id));
-        download(
-            m,
-            &part,
-            &format!("{repository}/{}/{}", spec.directory, spec.file),
-            spec.sha256,
-            spec.size,
-        )?;
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, &part, CWD, &path, RenameFlags::NOREPLACE)?;
-        m.files.remove(&part);
-        m.record(&path, Kind::Model)?;
-        m.save()?;
+        return Ok(());
     }
-    Ok(path)
+    let part = m
+        .models_dir
+        .join(format!(".kirika-{}-{sha256}.part", m.installation_id));
+    download(m, &part, url, sha256, size)?;
+    ensure!(
+        part.metadata()?.len() == size,
+        "incorrect download size for {}",
+        path.display()
+    );
+    renameat_with(CWD, &part, CWD, path, RenameFlags::NOREPLACE)?;
+    m.files.remove(&part);
+    m.record(path, Kind::Model)?;
+    m.save()
 }
 
 pub fn saved(config_dir: &Path) -> Result<Option<Config>> {
@@ -688,9 +662,9 @@ pub async fn prepare(m: &mut Manifest, plan: selection::Plan) -> Result<Config> 
             let light = if cfg.needs_japanese() {
                 language::check_mecab_download()?;
                 eprintln!("Japanese also needs MeCab (205 KB if missing).");
-                &model::MULTILINGUAL
+                catalog::builtin("kokoro-multilingual")
             } else {
-                Family::Kokoro.spec()
+                Family::Kokoro.package()
             };
             eprintln!("The verified GPU no longer meets the Higgs recommendation.");
             ensure!(
@@ -843,12 +817,9 @@ mod tests {
         m.mkdir(&paths.state)?;
         let downloads = paths.cache.join("downloads");
         m.mkdir(&downloads)?;
-        let legacy = downloads.join(format!("{}-cuda.part", m.installation_id));
-        fs::write(&legacy, "legacy")?;
-        m.record(&legacy, Kind::Partial)?;
         let sum = "a".repeat(64);
         let current = worker_archive(&mut m, "cuda", &sum)?;
-        assert!(!legacy.exists() && !current.exists());
+        assert!(!current.exists());
         fs::write(&current, "partial")?;
         m.record(&current, Kind::Partial)?;
         m.save()?;

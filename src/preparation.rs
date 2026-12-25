@@ -47,7 +47,7 @@ impl RuntimeOptions {
 #[derive(Clone, Copy, ValueEnum)]
 enum Designer {
     Higgs,
-    #[value(name = "qwen-voicedesign", alias = "qwen3-tts-1.7b-voicedesign")]
+    #[value(name = "qwen-voicedesign")]
     Qwen,
 }
 
@@ -59,7 +59,11 @@ pub struct Create {
     #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u8).range(1..=10))]
     candidates: u8,
     /// Speaker identity and normal delivery. Required for Qwen, unsupported by Higgs.
-    #[arg(long, required_unless_present = "designer", required_if_eq_any = [("designer", "qwen-voicedesign"), ("designer", "qwen3-tts-1.7b-voicedesign")])]
+    #[arg(
+        long,
+        required_unless_present = "designer",
+        required_if_eq("designer", "qwen-voicedesign")
+    )]
     description: Option<String>,
     /// Use Higgs for a random speaker or Qwen VoiceDesign for a description.
     #[arg(long, value_enum, default_value = "qwen-voicedesign")]
@@ -202,9 +206,7 @@ fn configuration(
             (Some(_), Some(_)) => {
                 bail!("multiple Higgs models registered, supply --higgs-model PATH")
             }
-            _ => xdg("XDG_DATA_HOME", ".local/share")?
-                .join("models")
-                .join(family.spec().file),
+            _ => setup::package_path("higgs")?,
         };
         ensure!(
             cfg.model.is_file(),
@@ -374,13 +376,13 @@ pub async fn create(opts: Create) -> Result<()> {
                 .context("Qwen VoiceDesign requires --description")?;
             validate_text(description)?;
             ensure!(description.len() <= 4096, "description exceeds 4096 bytes");
-            let model = opts.model.unwrap_or(
-                xdg("XDG_DATA_HOME", ".local/share")?
-                    .join("models/qwen3-tts-12hz-1.7b-voicedesign-q8_0.gguf"),
-            );
+            let model = match opts.model {
+                Some(path) => path,
+                None => setup::package_path("qwen-voicedesign")?,
+            };
             ensure!(
                 model.is_file(),
-                "supply --model PATH to a local Qwen3-TTS VoiceDesign GGUF"
+                "run kirika models download qwen-voicedesign or supply --model PATH to a local Qwen3-TTS VoiceDesign GGUF"
             );
             completion.fill_missing |= completion.emotions != Some(Coverage::Available);
             (Family::Qwen, Some(model))
@@ -393,7 +395,7 @@ pub async fn create(opts: Create) -> Result<()> {
         runtime_opts.engine.as_deref(),
     )?;
     if family == Family::Qwen {
-        crate::model::check_qwen_instructions(&cfg.model, "voice_design")?;
+        crate::model_qwen::check_instructions(&cfg.model, "voice_design")?;
     } else if completion.generation_requested() {
         completion.generation.higgs_model = Some(cfg.model.clone());
     }

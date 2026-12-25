@@ -8,7 +8,9 @@ kirika doctor local  --backend --device --headless --help|-h --home --json --pla
 kirika doctor remote  --help|-h --home --json --plain --playback --port --server --token-file
 kirika mcp  --help|-h --home --no-start --playback --port --server --token-file
 kirika models  --help|-h --home
-kirika models add  --alias --download --help|-h --home --model --model-family --prefix --speaker --speaker-instructions --trained --voice <id>!
+kirika models add  --alias --download --help|-h --home --model --prefix --speaker --speaker-instructions --trained --voice <id>!
+kirika models catalog  --help|-h --home --json --plain
+kirika models download  --help|-h --home <package>!
 kirika models inspect  --help|-h --home --json --plain <id>!
 kirika models list  --help|-h --home --json --plain
 kirika models remove  --help|-h --home <id>!
@@ -41,5 +43,5 @@ kirika voices inspect  --emotion --help|-h --home --json --plain --preview <name
 kirika voices list  --help|-h --home --json --local --plain --port --remote --server --token-file
 kirika voices preview  --emotion --help|-h --home <name>
 kirika voices train  --base --epochs --help|-h --home --learning-rate --method --model --train-device --trainer <name>!
-kirika voices verify  --backend --base! --device --help|-h --home --language --min-similarity --synthesize --tools-dir <name>!
+kirika voices verify  --backend --base --device --help|-h --home --language --min-similarity --synthesize --tools-dir <name>!
 kirika warmup  --help|-h --home --port --server --token-file

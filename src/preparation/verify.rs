@@ -16,7 +16,7 @@ pub struct Verify {
     name: String,
     /// Qwen 0.6B Base snapshot containing the speaker encoder.
     #[arg(long)]
-    base: PathBuf,
+    base: Option<PathBuf>,
     /// Trusted analysis tools installed by scripts/setup-import.sh.
     #[arg(long)]
     tools_dir: Option<PathBuf>,
@@ -139,7 +139,7 @@ fn clipping(pcm: &[i16]) -> f32 {
 
 impl Verifier {
     pub(super) fn new(dir: &Path, base: &Path, tools: Option<&Path>, minimum: f32) -> Result<Self> {
-        let encoder = SpeakerEncoder::open(&base.join("model.safetensors"))?;
+        let encoder = SpeakerEncoder::open(&base.join(crate::catalog::checkpoint_file("weights")))?;
         let identity = encoder.encode(&dir.join("reference.wav"))?;
         let classifier = classifier(tools)?;
         Ok(Self {
@@ -178,12 +178,11 @@ pub async fn run(opts: Verify) -> Result<()> {
     let dir = voices::installed(&opts.name)?;
     Reference::load(&dir)?;
     let missing = missing(&dir)?;
-    let mut verifier = Verifier::new(
-        &dir,
-        &opts.base,
-        opts.tools_dir.as_deref(),
-        opts.min_similarity,
-    )?;
+    let base = match opts.base {
+        Some(path) => path,
+        None => setup::package_path("qwen-base-bf16")?,
+    };
+    let mut verifier = Verifier::new(&dir, &base, opts.tools_dir.as_deref(), opts.min_similarity)?;
     let mut results = std::collections::BTreeMap::new();
     let mut passed = missing.is_empty();
     let labels =

@@ -93,7 +93,7 @@ fn retraining_preserves_the_dataset_and_protects_the_configured_model() -> Resul
     fs::write(voice.join("reference.txt"), "unfinished")?;
     fs::create_dir(home.join("config"))?;
     let config = home.join("config/config.toml");
-    let base = format!("model = '/base.gguf'\nvoice_dir = {voice:?}\n");
+    let base = format!("model_family = 'higgs'\nmodel = '/base.gguf'\nvoice_dir = {voice:?}\n");
     fs::write(&config, &base)?;
     let blocked = delete(home, &["Demo", "--yes"])?;
     assert!(String::from_utf8(blocked.stderr)?.contains("default voice"));

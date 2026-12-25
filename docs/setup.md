@@ -96,7 +96,7 @@ kirika setup --model-family auto --backend auto --device auto --yes
 - **CPU** uses system RAM. Kokoro uses the portable worker and needs eSpeak NG language data for English and several other languages. See the [audio.cpp language requirements](https://github.com/0xShug0/audio.cpp/blob/main/docs/models/kokoro_tts.md#runtime-resources). On an i5-10400F a short English notification took about 1.1 seconds with Kokoro. Explicit `--model-family higgs --backend cpu` works but needs several GiB of RAM and can take minutes to initialize. A two-second clip took about 24 seconds to generate on that CPU.
 - **GPU** requires a physical GPU. `gpu` tries CUDA and then Vulkan. Use `cuda` or `vulkan` to require one API. See [device selection](#choose-the-gpu) for multiple cards.
 - **Automatic** picks the model during setup. At runtime `--backend auto` uses the GPU for Higgs and the CPU for Kokoro and Qwen unless a GPU device is selected. A startup failure never triggers a second model download. CPU and GPU are separate modes without partial offloading.
-- **Switching** retains previous settings for omitted choices, including the model on older Higgs installations. Specify both flags to change both. Setup keeps previously downloaded models and Higgs recordings. For an external GGUF pass `--model /path/to/file.gguf` when switching back. Recent audio.cpp GGUFs identify their family. For ambiguous files supply `--model-family` as well.
+- **Switching** retains previous settings for omitted choices, including the selected model. Specify both flags to change both. Setup keeps previously downloaded models and Higgs recordings. For an external GGUF pass `--model /path/to/file.gguf` when switching back. External GGUFs must contain the audio.cpp family tag.
 - **Verification** is available through `kirika paths --json`, `kirika doctor local` and, while serving, `kirika status`. Live status includes `model_family`, `requested_backend`, `backend`, `device` and `default_voice`. Model selection lives on the server. HTTP and MCP clients use its active model.
 
 ## Choose speech languages
@@ -160,6 +160,59 @@ You can supply just one worker. Use `--engine` for backends without a dedicated 
 
 Setup checks the worker, tests speech for the selected languages, prepares the spoken error cache and creates a private token if needed. It replaces `config.toml` only after the checks pass. A fresh Higgs setup generates a neutral `test` reference by default. Use `--voice NAME` to select an existing reference or [create another voice](voices.md#add-a-named-voice) separately.
 
+## Model catalog
+
+The desktop build includes the [bundled catalog](../models.toml). Browse it before setup or after installation. `models list` shows only the speech models registered on this machine.
+
+```sh
+kirika models catalog
+kirika models catalog --json
+```
+
+After managed setup, download a package by ID. Each command prints the local file or directory path. Downloads leave the running speech configuration unchanged.
+
+```sh
+kirika models download qwen-voicedesign
+kirika models download qwen-base-bf16
+```
+
+The [voice designer](voices.md#design-a-voice) uses the first package. [Training and verification](voices.md#train-and-export-a-qwen-speaker) use the second. These commands discover the built-in packages in the configured models directory. You can still specify a local file with `--model` or a snapshot directory with `--base`.
+
+For an inference package, stop the server and use `kirika models add custom --download qwen-custom-0.6b` to download and register it in one step. See [multiple models](voices.md#use-several-models-together). GGUFs must include the audio.cpp family tag. Qwen speech models must include a readable embedded configuration. The package ID selects the download. The first argument names the worker model.
+
+Model configuration requires an explicit `model_family`. The `models add` command reads the GGUF tag directly. Use `--model-family` with `setup` to choose a managed speech model. Complete any pending model transfers before switching versions because partial downloads are keyed by SHA-256.
+
+Kirika checks byte counts and SHA-256 hashes. Repeating a command reuses matching files and resumes interrupted transfers. A conflicting file is left untouched. A snapshot is verified one file at a time. Rerun the command to finish an incomplete snapshot.
+
+### Add packages without rebuilding
+
+Create `models.toml` beside `config.toml` in the configuration directory shown by `kirika paths`. The default is `~/.config/kirika/models.toml`, or `DIR/config/models.toml` with `--home DIR`. Kirika loads the file on each catalog or download command. Pick a new ID for each package. Built-in IDs are reserved.
+
+This example uses placeholder values. Replace the source, filename, size and checksum with those of a trusted, compatible GGUF. Pin the HTTPS source directory to a specific revision. Kirika appends a slash and the filename.
+
+```toml
+[models.my_voice_pack]
+family = "qwen3-tts"
+purpose = "inference"
+format = "gguf"
+description = "My packaged speakers"
+source = "https://example.org/voices/resolve/REVISION"
+filename = "speakers.gguf"
+size = 123456
+sha256 = "REPLACE_WITH_64_LOWERCASE_HEX_DIGITS"
+```
+
+```sh
+kirika models catalog --plain
+kirika models download my_voice_pack
+# With the service stopped, reuse the downloaded file.
+kirika models add extra --download my_voice_pack --prefix extra-
+```
+
+Use `higgs`, `kokoro` or `qwen3-tts` for the family. A GGUF can have purpose `inference` or `design`. For a `training` package use format `safetensors` and follow the `qwen-base-bf16` example in the bundled catalog. Its `filename` names the local directory. Each entry in `files` supplies a relative filename, size and SHA-256. The package size is the sum of file sizes. The trainer still requires a compatible Qwen 0.6B Base snapshot.
+
+User packages go under `catalog/ID/` in model storage. Pass the path printed by `models download` to `voices create --model` or `voices train --base` for custom packages. Editing the catalog leaves installed assets and registrations intact. Home migration copies the user catalog and leaves the original in place.
+
 ## Storage and unattended setup
 
 Pass setup options to the release installer after `bash -s --`, or to the executable as shown below. These examples are separate installation choices.
@@ -178,7 +231,7 @@ Use `--yes` to accept setup defaults and required downloads without prompts. Opt
 | Choice | Storage behavior |
 | --- | --- |
 | Default | Uses [XDG directories](#file-locations). Workers and models live under `~/.local/share/kirika/`. |
-| `--models-dir DIR` | Store GGUF weights separately. A pre-existing custom directory is treated as shared. |
+| `--models-dir DIR` | Store models and training snapshots separately. A pre-existing custom directory is treated as shared. |
 | `--model FILE` | Read an existing GGUF in place. Kirika leaves the original file alone. |
 | `--home DIR` | Keep the executable, configuration, voices, engines, import tools, models, logs, cache and state under one private directory. Use a dedicated location outside the checkout. |
 | `--portable --home DIR` | Also skip the command shortcut, shell completions, systemd, MCP registrations and agent skills. Run `DIR/bin/kirika` directly. Temporary worker sockets still use the OS runtime directory. |
@@ -190,6 +243,7 @@ The installed executable discovers its custom home when invoked through a shortc
 | Default location | Contents |
 | --- | --- |
 | `~/.config/kirika/config.toml` | Worker and model paths, `model_family`, `backend`, device selection, `voice_dir`, `qwen_speaker`, `languages`, `kokoro_voice` and `kokoro_voices` |
+| `~/.config/kirika/models.toml` | Optional [model catalog additions](#add-packages-without-rebuilding) |
 | `~/.config/kirika/client.json` | Saved HTTP server address, private token file path and playback destination for the CLI and MCP |
 | `~/.config/kirika/token` | Private HTTP bearer token, mode `0600` |
 | `~/.local/share/kirika/voices/<name>/` | Matching `reference.wav` and `reference.txt` for each voice |

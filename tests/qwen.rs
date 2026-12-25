@@ -40,13 +40,24 @@ fn failed_training_keeps_the_reference_and_leaves_no_checkpoint() -> Result<()> 
     let root = tmp.path();
     let voice = root.join("voices/Demo");
     recording(&voice)?;
-    let base = root.join("models/Qwen3-TTS-12Hz-0.6B-Base");
+    let catalog = Command::new(env!("CARGO_BIN_EXE_kirika"))
+        .arg("--home")
+        .arg(root)
+        .args(["models", "catalog", "--json"])
+        .output()?;
+    ensure!(catalog.status.success());
+    let packages: Value = serde_json::from_slice(&catalog.stdout)?;
+    let snapshot = &packages["models"]["qwen-base-bf16"];
+    let models = root.join("storage");
+    let base = models.join(snapshot["filename"].as_str().unwrap());
     fs::create_dir_all(&base)?;
     fs::write(
-        base.join("config.json"),
+        base.join(snapshot["files"]["config"]["filename"].as_str().unwrap()),
         r#"{"tts_model_type":"custom_voice"}"#,
     )?;
-    let result = command(root, "train").output()?;
+    let result = command(root, "train")
+        .env("KIRIKA_MODELS_DIR", &models)
+        .output()?;
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("expected Qwen3-TTS"));
     assert!(!command(root, "export").output()?.status.success());

@@ -107,7 +107,7 @@ impl Entry {
         cfg.validate()
             .with_context(|| format!("check model {id}"))?;
         ensure!(
-            reg.is_none_or(|r| !r.trained) || (cfg.qwen_speaker.is_some() && speakers.len() <= 1),
+            reg.is_none_or(|r| !r.trained) || (cfg.qwen_speaker.is_some() && speakers.len() == 1),
             "trained exports require one Qwen speaker"
         );
         let library =
@@ -335,14 +335,13 @@ impl Registry {
         let entry = &self.models[model];
         entry.list.resolve(&mut speech)?;
         if entry.cfg.qwen_speaker.is_some() {
-            // Keep legacy single-speaker workers on the configured preset.
-            speech.voice = (entry.list.voices.len() > 1).then(|| {
+            speech.voice = Some(
                 speech
                     .voice
                     .as_deref()
                     .unwrap_or(&entry.list.default_voice)
-                    .to_ascii_lowercase()
-            });
+                    .to_ascii_lowercase(),
+            );
         }
         Ok(Resolved { speech, model })
     }
@@ -358,9 +357,7 @@ impl Registry {
 impl Config {
     /// Preserve the spelling of existing --speaker defaults in public names.
     pub fn discover_speakers(&mut self) -> Result<Vec<String>> {
-        let Some(mut names) = model_qwen::speakers(&self.model)? else {
-            return Ok(vec![]);
-        };
+        let mut names = model_qwen::speakers(&self.model)?;
         if let Some(speaker) = &self.qwen_speaker {
             let name = names
                 .iter_mut()

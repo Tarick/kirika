@@ -1,5 +1,7 @@
 #![cfg(feature = "server")]
 
+#[path = "fixtures/gguf.rs"]
+mod gguf;
 #[path = "fixtures/mock_worker.rs"]
 mod worker;
 
@@ -277,10 +279,10 @@ fn check_import_synthesis(root: &Path, tools: &Path) -> Result<()> {
     fs::write(&engine, worker::LAUNCHER)?;
     fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
     let model = root.join("model.gguf");
-    fs::write(&model, b"mock model")?;
+    fs::write(&model, gguf::tagged("higgs_audio_tts"))?;
     let config = root.join("config/kirika/config.toml");
     let saved = format!(
-        "engine = {engine:?}\nmodel = {model:?}\nvoice_dir = {:?}\n",
+        "model_family='higgs'\nengine = {engine:?}\nmodel = {model:?}\nvoice_dir = {:?}\n",
         root.join("kirika/voices/test")
     );
     let run = |name: &str, args: &[&str], worker: &Path| {

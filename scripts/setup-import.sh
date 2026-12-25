@@ -8,6 +8,22 @@ dest=${1:-"$root/import"}
 for command in ffmpeg curl tar sha256sum; do
     command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 1; }
 done
+# The installed binary passes the bundled catalog as the second argument.
+# In a checkout read the same simple, quoted [import] fields without eval.
+catalog=${2:-$(cat "$(dirname "${BASH_SOURCE[0]}")/../models.toml")}
+declare -A assets
+section=false
+assignment='^([a-z0-9_]+) = "([^"]+)"$'
+while IFS= read -r line; do
+    if [[ $line == '[import]' ]]; then
+        section=true
+    elif [[ $line == '['* ]]; then
+        section=false
+    elif $section && [[ $line =~ $assignment ]]; then
+        assets[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+    fi
+done <<< "$catalog"
+
 mkdir -p "$dest"
 cd "$dest"
 
@@ -37,17 +53,17 @@ mkdir -p onnxruntime
 tar -xzf "$runtime.tgz" -C onnxruntime --strip-components=1 \
     "$runtime/lib" "$runtime/LICENSE" "$runtime/ThirdPartyNotices.txt"
 
-model=sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
-if ! verify c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51 model.int8.onnx ||
-   ! verify f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc tokens.txt; then
-    download "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$model.tar.bz2" \
-        "$model.tar.bz2" 7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e
-    tar -xjf "$model.tar.bz2" --strip-components=1 "$model/model.int8.onnx" "$model/tokens.txt" "$model/LICENSE"
+model=${assets[sense_archive]}
+recognizer=${assets[recognizer]}
+tokens=${assets[tokens]}
+if ! verify "${assets[recognizer_sha256]}" "$recognizer" ||
+   ! verify "${assets[tokens_sha256]}" "$tokens"; then
+    download "${assets[sense_source]}/$model.tar.bz2" "$model.tar.bz2" "${assets[sense_sha256]}"
+    tar -xjf "$model.tar.bz2" --strip-components=1 "$model/$recognizer" "$model/$tokens" "$model/LICENSE"
 fi
-vad=2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f
-if ! verify "$vad" silero-v5.onnx; then
-    download https://raw.githubusercontent.com/snakers4/silero-vad/v5.1.2/src/silero_vad/data/silero_vad.onnx \
-        silero-v5.onnx.part "$vad"
-    mv silero-v5.onnx.part silero-v5.onnx
+vad=${assets[vad]}
+if ! verify "${assets[vad_sha256]}" "$vad"; then
+    download "${assets[vad_url]}" "$vad.part" "${assets[vad_sha256]}"
+    mv "$vad.part" "$vad"
 fi
 echo "Kirika voice analysis tools are ready in $PWD"

@@ -60,7 +60,7 @@ fn train(job: Job) -> Result<Report> {
         Device::Cpu
     };
     let samples = tch::no_grad(|| data::prepare(&job, device))?;
-    let path = job.checkpoint.join("model.safetensors");
+    let path = &job.weights;
     let mut weights = Weights(Default::default());
     for (name, t) in Tensor::read_safetensors(path)? {
         ensure!(
@@ -123,7 +123,7 @@ fn train(job: Job) -> Result<Report> {
         );
         output.push((name, saved));
     }
-    Tensor::write_safetensors(&output, job.checkpoint.join("trained.safetensors"))?;
+    Tensor::write_safetensors(&output, &job.result)?;
     Ok(report)
 }
 

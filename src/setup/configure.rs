@@ -49,8 +49,8 @@ fn existing(path: &Path, options: &Options) -> Result<Config> {
             "changing model family requires --model FILE or managed setup"
         );
         cfg.model_family = family;
-    } else if supplied && let Some(found) = Family::detect(&cfg.model)? {
-        cfg.model_family = found;
+    } else if supplied {
+        cfg.model_family = Family::detect(&cfg.model)?;
     }
     if changed || manual.speaker.is_some() || cfg.model_family != Family::Qwen {
         cfg.qwen_speaker = manual.speaker.clone();
@@ -185,12 +185,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let cfg = parse_manual(
             &dir.path().join("config.toml"),
-            &[
-                "--cuda-engine",
-                "missing-cuda-worker",
-                "--model",
-                "Cargo.toml",
-            ],
+            &["--cuda-engine", "missing-cuda-worker"],
         )?;
         assert_eq!(cfg.backend, Mode::Auto);
         assert_eq!(cfg.device, None);
@@ -202,18 +197,23 @@ mod tests {
     }
 
     #[test]
-    fn partial_updates_preserve_legacy_settings_and_overrides_are_temporary() -> Result<()> {
+    fn partial_updates_preserve_settings_and_overrides_are_temporary() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("config.toml");
+        let model = dir.path().join("model.gguf");
+        fs::write(&model, crate::test_gguf::tagged("higgs_audio_tts"))?;
         fs::write(
             &path,
-            r#"
+            format!(
+                r#"
+            model_family = "higgs"
             backend = "vulkan"
             device = "RTX 3060"
             engine = "/shared"
-            model = "Cargo.toml"
+            model = {model:?}
             voice_dir = "/existing"
-        "#,
+        "#
+            ),
         )?;
         let cfg = parse_manual(&path, &["--cuda-engine", "Cargo.toml"])?;
         assert_eq!(cfg.backend, Mode::Vulkan);
