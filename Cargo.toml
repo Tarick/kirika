@@ -1,6 +1,6 @@
 [package]
 name = "kirika"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 description = "Local speech notifications and CPU/GPU benchmarks with Kokoro, Higgs and Qwen3-TTS"
 publish = false
