@@ -479,11 +479,7 @@ impl Generation {
             .as_ref()
             .map(|base| verify::Verifier::new(dir, base, tools, 0.65))
             .transpose()?;
-        let attempts = if verifier.is_some() {
-            self.attempts.unwrap_or(3)
-        } else {
-            1
-        };
+        let attempts = self.attempts.unwrap_or(3);
         script("neutral", language)?;
         let library = Library::single(dir, Family::Higgs)?;
         let runtime = Runtime::resolve(&cfg).await.map_err(worker_error(&cfg))?;
@@ -497,15 +493,31 @@ impl Generation {
             private_dir(output)?;
             for attempt in 0..attempts {
                 let seed = opts.seed.wrapping_add(u32::from(attempt));
-                let clip = worker
+                let can_retry = attempt + 1 < attempts;
+                let clip = match worker
                     .synthesize(&prompt, None, None, seed, |_| Ok(()))
                     .await
-                    .map_err(worker_error(&cfg))?;
-                let candidate = tempfile::tempdir_in(output)?;
-                if clip.seconds() < 1. && attempt + 1 < attempts {
+                {
+                    Ok(clip) => clip,
+                    Err(error) if crate::engine::diagnostic(&error) == "generation_limit" => {
+                        let message = format!(
+                            "Higgs reached the generation limit for the {label} reference at seed {seed}"
+                        );
+                        if !can_retry {
+                            return Err(error).context(format!(
+                                "{message} on attempt {attempts}. Try a different seed"
+                            ));
+                        }
+                        eprintln!("{message}. Retrying with seed {}", seed.wrapping_add(1));
+                        continue;
+                    }
+                    Err(error) => return Err(worker_error(&cfg)(error)),
+                };
+                if clip.seconds() < 1. && can_retry {
                     eprintln!("Retrying short {label} reference");
                     continue;
                 }
+                let candidate = tempfile::tempdir_in(output)?;
                 save(
                     candidate.path(),
                     &clip,
@@ -523,7 +535,7 @@ impl Generation {
                     eprintln!("{label} seed {seed}: {}", serde_json::to_string(&result)?);
                     if !result.passed {
                         ensure!(
-                            attempt + 1 < attempts,
+                            can_retry,
                             "no acceptable {label} reference after {attempts} attempts"
                         );
                         continue;

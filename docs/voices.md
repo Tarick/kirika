@@ -171,6 +171,8 @@ kirika voices preview assistant --emotion happy
 
 Use `--emotions happy,sad` instead of `--missing-emotions` for a subset. Existing recordings are preserved. Kirika rejects malformed pairs and symlinks. For older voices without language metadata, generation defaults to English. Pass `--language` to select another language. The generator uses the base pair and an emotion tag for each script. Only the spoken words go into the transcript.
 
+If Higgs reaches its generation limit or returns less than one second of audio, Kirika retries just that expression with the next seed. It tries up to three seeds per expression by default. For example, if `fearful` fails at seed 42, Kirika tries 43 and then 44 if needed. The base voice stays the same and each other expression still starts at 42. If all attempts fail, Kirika leaves the new recordings unpublished.
+
 New pairs include a private versioned `voice.toml` alongside the WAV and transcript. It records language, emotion and origin, including the seed and description for designed voices. Old pairs still work. Keep these files private and include the entire directory in backups. Inspection reports missing labels and whether coverage is partial or complete. Complete means a valid base and six expressive pairs exist. The base can be non-neutral if no neutral recording was available.
 
 ### Verify expression and speaker identity

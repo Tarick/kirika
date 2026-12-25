@@ -44,6 +44,24 @@ async fn speech(Json(request): Json<Value>) -> Response {
         .unwrap();
     writeln!(log, "{request}").unwrap();
     let input = request["input"].as_str().unwrap();
+    if input.starts_with("<|emotion:fear|>")
+        && let Ok(mode) = env::var("MOCK_FEAR_ERROR")
+    {
+        match mode.as_str() {
+            "limit" => return (StatusCode::BAD_REQUEST, "token limit reached").into_response(),
+            "reject" => return (StatusCode::BAD_REQUEST, "invalid input").into_response(),
+            "limit_42" if request["options"]["seed"] == 42 => {
+                let delta = json!({"type":"speech.audio.delta","audio":STANDARD.encode([0, 4])});
+                let error = json!({"type":"speech.audio.error","message":"max_tokens reached"});
+                return (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {delta}\n\ndata: {error}\n\n"),
+                )
+                    .into_response();
+            }
+            _ => {}
+        }
+    }
     if request["model"] == "kokoro"
         && (request["voice"].as_str().is_none()
             || request.get("options").is_some()

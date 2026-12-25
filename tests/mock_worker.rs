@@ -1401,6 +1401,99 @@ async fn seeded_higgs_creation_preserves_the_qwen_default() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "binds a Unix socket"]
+async fn voice_design_retries_only_the_limited_expression() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let model = root.join("design.gguf");
+    qwen_model(
+        &model,
+        br#"{"tts_model_type":"voice_design","tts_model_size":"1b7"}"#,
+    )?;
+    let output = configured(root)
+        .env("MOCK_REFERENCE", "1")
+        .env("MOCK_FEAR_ERROR", "limit_42")
+        .args([
+            "voices",
+            "create",
+            "akemi",
+            "--language",
+            "ja",
+            "--seed",
+            "42",
+        ])
+        .args(["--emotions", "all", "--description", "A warm narrator"])
+        .args(["--backend", "cpu", "--model"])
+        .arg(model)
+        .output()
+        .await?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(output.status.success(), "{stderr}");
+    let result: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["variants"].as_array().unwrap().len(), 6);
+    let log = fs::read_to_string(root.join("requests.jsonl"))?;
+    assert_eq!(log.lines().count(), 8);
+    let mut fear_seeds = Vec::new();
+    for line in log.lines() {
+        let request: Value = serde_json::from_str(line)?;
+        let seed = request["options"]["seed"]
+            .as_u64()
+            .context("missing seed")?;
+        if request["input"]
+            .as_str()
+            .unwrap()
+            .starts_with("<|emotion:fear|>")
+        {
+            fear_seeds.push(seed);
+        } else {
+            assert_eq!(seed, 42);
+        }
+    }
+    assert_eq!(fear_seeds, [42, 43]);
+    let dir = root.join("data/kirika/voices/akemi");
+    let wav = hound::WavReader::open(dir.join("emotions/fearful/reference.wav"))?;
+    assert_eq!(wav.duration(), 24_000);
+    for (file, seed) in [("voice.toml", 42), ("emotions/fearful/voice.toml", 43)] {
+        let metadata: toml::Value = toml::from_str(&fs::read_to_string(dir.join(file))?)?;
+        assert_eq!(metadata["origin"]["seed"].as_integer(), Some(seed));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds a Unix socket"]
+async fn expression_retries_are_bounded_and_preserve_the_library() -> Result<()> {
+    for (mode, diagnostic, expected) in [
+        ("limit", "generation_limit", 3),
+        ("reject", "worker_rejected", 1),
+    ] {
+        let tmp = TempDir::new()?;
+        let root = tmp.path();
+        profile(root)?;
+        let output = configured(root)
+            .env("MOCK_REFERENCE", "1")
+            .env("MOCK_FEAR_ERROR", mode)
+            .args(["voices", "enrich", "test", "--emotions", "happy,fearful"])
+            .output()
+            .await?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            !output.status.success() && stderr.contains(diagnostic),
+            "{stderr}"
+        );
+        if mode == "limit" {
+            ensure!(stderr.contains("fearful reference at seed 44"), "{stderr}");
+            ensure!(!stderr.contains("GPU speech worker failed"), "{stderr}");
+        }
+        let log = fs::read_to_string(root.join("requests.jsonl"))?;
+        assert_eq!(log.lines().count(), 1 + expected);
+        assert!(!root.join("data/kirika/voices/test/emotions").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds a Unix socket"]
 async fn design_enrich_and_clone_share_private_references() -> Result<()> {
     let tmp = TempDir::new()?;
     let root = tmp.path();
