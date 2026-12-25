@@ -1,4 +1,4 @@
-//! A stdio client of the resident service. Discovery works before the first init.
+//! A stdio client of the resident service. Discovery works before setup.
 use crate::{
     client::{Client, RequestKind},
     protocol::{valid_event_id, valid_job_id},
@@ -86,7 +86,7 @@ impl Adapter {
         .await
     }
 
-    /// List the configured server's voice names and default_voice without playing audio.
+    /// List selectable voices, default_voice and available model and control details without playing audio.
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn list_voices(&self, Parameters(_): Parameters<ListVoices>) -> CallToolResult {
         self.forward(RequestKind::Voices).await

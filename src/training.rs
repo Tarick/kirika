@@ -2,6 +2,7 @@
 mod encoder;
 mod protocol;
 mod weights;
+pub(crate) use weights::Weights as SpeakerEncoder;
 
 use crate::{Family, private_dir, process, setup, speech, validate_text, voices, xdg};
 use anyhow::{Context, Result, ensure};
@@ -22,13 +23,13 @@ use std::{
 const MODEL: &str = "qwen3-tts-0.6b";
 
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
-enum Method {
+pub(crate) enum Method {
     Embedding,
     Full,
 }
 
 impl Method {
-    fn directory(self) -> &'static str {
+    pub(crate) fn directory(self) -> &'static str {
         match self {
             Self::Embedding => MODEL,
             Self::Full => "qwen3-tts-0.6b-full",
@@ -72,6 +73,12 @@ pub struct Train {
 
 #[derive(Args)]
 pub struct Export {
+    /// Also register the exported model for notification speech.
+    #[arg(long)]
+    register: bool,
+    /// Public voice and model name for --register, e.g. assistant-full.
+    #[arg(long, requires="register",value_parser=speech::voice_name)]
+    alias: Option<String>,
     #[command(flatten)]
     target: Target,
     /// Override the managed audio.cpp converter or audiocpp_gguf on PATH.
@@ -390,6 +397,10 @@ pub async fn export(opts: Export) -> Result<()> {
     fs::set_permissions(&output, fs::Permissions::from_mode(0o600))?;
     renameat_with(CWD, &output, CWD, &dest, RenameFlags::NOREPLACE)?;
     setup::written(&dest, setup::Kind::Voice, true);
+    if opts.register {
+        crate::registry::register_export(&name,&dest,opts.alias)
+            .with_context(||format!("exported {} but registration failed. Use kirika models add ID --model {:?} --speaker {name} --trained",dest.display(),dest))?;
+    }
     println!("{}", json!({"model":dest,"speaker":name}));
     Ok(())
 }

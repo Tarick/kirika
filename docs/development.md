@@ -152,7 +152,7 @@ In a second terminal in the project root, check readiness and send a notificatio
 
 ```sh
 ./target/release/kirika status
-./target/release/kirika voices list
+./target/release/kirika voices list --remote
 ./target/release/kirika notify --voice kirika --emotion elation --event-id demo-1 'All twelve tests passed.'
 ```
 

@@ -1,11 +1,11 @@
-//! Offline import runs once under the same library lock as init.
-mod model;
+//! Offline import runs once under the same library lock as voice creation.
+pub(crate) mod model;
 mod selection;
 
 use crate::{
     audio::RATE,
     private_dir, process,
-    voices::{EMOTIONS, Reference},
+    voices::{EMOTIONS, Manifest, Origin, Reference},
     xdg,
 };
 use anyhow::{Context, Result, ensure};
@@ -25,7 +25,13 @@ use tokio::io::AsyncReadExt;
 const FRAME: usize = 768; // 32 ms at 24 kHz, or 512 samples at 16 kHz.
 
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("generation")
+    .args(["fill_missing", "generator", "higgs_model", "verify_base"])
+    .multiple(true)))]
+#[command(mut_group("Inference", |group| group.requires("generation")))]
 pub struct Options {
+    #[command(flatten)]
+    preparation: crate::preparation::Completion,
     /// Retain all accepted segments and transcripts for offline training.
     #[arg(long)]
     keep_dataset: bool,
@@ -41,6 +47,8 @@ pub struct Options {
     /// Zero-based audio stream index within each container.
     #[arg(long, default_value_t = 0)]
     audio_stream: u16,
+    #[command(flatten, next_help_heading = "Higgs synthesis only")]
+    inference: crate::cli::Inference,
 }
 
 // Probe explicitly supplied regular files regardless of extension.
@@ -137,7 +145,7 @@ async fn analyze_file(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .context("import-voice requires ffmpeg on PATH")?;
+        .context("kirika voices import requires ffmpeg on PATH")?;
     let mut audio = decoder.stdout.take().context("open FFmpeg audio pipe")?;
     let mut detector = model::Detector::new();
     let mut segments = Segments::default();
@@ -265,6 +273,12 @@ fn write_pair(dir: &Path, clip: &Candidate) -> Result<()> {
     private_dir(dir)?;
     write_wav(&dir.join("reference.wav"), clip)?;
     writeln!(private_file(&dir.join("reference.txt"))?, "{}", clip.text)?;
+    Manifest::write(
+        dir,
+        &clip.info.language,
+        &clip.info.emotion,
+        Origin::Recording,
+    )?;
     Reference::load(dir).context("validate imported voice reference")?;
     Ok(())
 }
@@ -377,6 +391,22 @@ pub async fn run(name: String, opts: Options) -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&metadata)?
     )?;
+    let language = if opts.language == "auto" {
+        &base.info.language
+    } else {
+        &opts.language
+    };
+    drop(model);
+    drop(vad);
+    let generated = opts
+        .preparation
+        .finish(
+            dir,
+            language,
+            &crate::preparation::RuntimeOptions::for_import(tools, opts.inference),
+        )
+        .await?;
+    variants.extend(generated);
     report["voice"] = name.into();
     report["variants"] = serde_json::to_value(variants)?;
     crate::setup::install_import(dir, &dest)?;

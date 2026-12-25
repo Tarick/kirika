@@ -49,13 +49,13 @@ kirika unmute
 
 ## Voices and delivery
 
-Run `kirika voices list` against the running server. In a terminal, Kirika shows the default voice first, groups presets by language and flags unavailable voices. Use `kirika voices list --json` for indented JSON. Piping or redirecting `kirika voices list` without the flag keeps the JSON on one line.
+Run `kirika voices list` to see [available voices](voices.md#custom-voices). On desktop, use `kirika voices list --remote` to see exactly what the running service offers. In a terminal, Kirika marks the default voice with ★, groups voices by model, source and language when available, and explains why any presets are unavailable. Piping or redirecting the command produces compact JSON. Use `kirika voices list --json` for indented JSON or `kirika voices list --plain | less` to page through the formatted catalog.
 
 **Kokoro** defaults to `af_heart`. Its JSON includes `languages` (voice IDs to language codes), `language_voices` (configured defaults) and `unavailable` when presets lack resources. Check a single preset locally with `kirika voices inspect jf_alpha --json`. Use `kirika notify --voice af_bella "Tests passed."` or `kirika notify --voice jf_alpha "テストが完了しました。"`. Stop the service before changing the persisted default with `kirika voices default af_bella`.
 
-**Qwen3-TTS Base** uses the [same imported voices as Higgs](voices.md#use-a-reference-with-qwen3-tts). Try `kirika notify --voice assistant --language ja 'テストが完了しました。'`. An exported CustomVoice model exposes only its packaged speaker.
+**Qwen3-TTS Base** uses the [same imported voices as Higgs](voices.md#use-a-reference-with-qwen3-tts). Try `kirika notify --voice assistant --language ja 'テストが完了しました。'`. Each trained export has its own speaker. [Register additional models](voices.md#use-several-models-together) to use trained speakers, Qwen built-ins and Kokoro presets in the same service. Voice names are case-sensitive.
 
-Kokoro and Qwen accept volume, pronunciation and queue settings. Kirika rejects emotion, sound effects, style, pitch and speed for these models, including settings inherited from profiles.
+Qwen Base accepts [emotions with matching recordings](voices.md#how-kirika-selects-a-reference), including those inherited from profiles. A missing or unmapped expression returns an unsupported control error. An instruction-capable [packaged Qwen speaker](voices.md#packaged-speakers) can use emotion instructions when enabled. Kokoro and ordinary packaged speakers reject emotion requests. Sound effects, style, pitch and speed require Higgs. Volume, pronunciation and queue settings work across models.
 
 **Higgs** starts with `test`. After [adding a second voice](voices.md#add-a-named-voice), you might see this in the terminal.
 

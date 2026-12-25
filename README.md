@@ -31,7 +31,7 @@ Open a second terminal in the same directory and send a test message.
 ./target/release/kirika notify --wait 'The build finished.'
 ```
 
-Look for `"mode":"simulated"` in the status and `"state":"played"` in the result. The simulator makes no sound. Press **Ctrl+C** in the first terminal before starting desktop setup.
+Look for `simulated` on the **Mode** line and `"state":"played"` in the notification result. The simulator makes no sound. Press **Ctrl+C** in the first terminal before starting desktop setup.
 
 ### Hear your first notification
 
@@ -42,6 +42,8 @@ On Linux x86-64, install the PipeWire tools, WirePlumber, curl, GNU tar and gzip
 ```
 
 Choose **Desktop** and select your languages. Setup recommends a model for your hardware, downloads it and tests it silently.
+
+Already have a worker and GGUF? Use [`setup local --configure-only` or `setup headless --configure-only`](docs/setup.md#configure-existing-files) to validate and save settings without installing anything.
 
 | Model | Best for | Download |
 | --- | --- | --- |
@@ -68,13 +70,17 @@ kirika notify --wait 'Your build is ready.'
 
 ## Everyday commands
 
-Use `kirika COMMAND --help` for options specific to a command, including nested commands such as `kirika voices import --help`. For example, `voices list` accepts HTTP connection options, while `voices import` reads recordings locally. Use `kirika notify` for HTTP speech in both builds. In the client-only build, `speak` is an alias for `notify`.
+Use `kirika COMMAND --help` for options specific to a command, including nested commands such as `kirika voices import --help`. On desktop, `kirika voices list` reads local configuration unless you specify HTTP connection settings. Use `--local` to ignore saved or environment settings and `--remote` to query the running service. The client-only build always queries the service. Use `kirika notify` for HTTP speech in both builds. In the client-only build, `speak` is an alias for `notify`.
 
 For help with one mode, use `kirika setup client --help`, `kirika doctor remote --help` or `kirika serve simulate --help`. Put options after the complete command name. Existing scripts using `speak --http`, `serve --simulate`, `setup --client`, `setup --headless`, `doctor --local-only` and `doctor --remote-only` continue to work.
 
 | Task | Command |
 | --- | --- |
 | List available voices | `kirika voices list` |
+| List local models and voice counts | `kirika models list` |
+| [Generate a synthetic reference](docs/voices.md#add-a-named-voice) with Higgs, with the service stopped | `kirika voices create narrator --designer higgs --seed 77` |
+| [Add Qwen built-in voices](docs/voices.md#use-several-models-together) after setup, with the service stopped | `kirika models add custom --download qwen-custom-0.6b` |
+| Choose a registered voice for one message | `kirika notify --voice vivian 'Build complete.'` |
 | See active and waiting jobs | `kirika queue` |
 | Check or cancel one job | `kirika status JOB_ID` or `kirika cancel JOB_ID` |
 | Stop all speech and clear the queue | `kirika stop` |
@@ -85,11 +91,24 @@ For help with one mode, use `kirika setup client --help`, `kirika doctor remote 
 
 By default, server playback returns a job ID as soon as the message joins the queue. Add `--wait` when a script needs to know whether playback succeeded.
 
+### Terminal and script output
+
+`models list`, `models inspect`, `voices list`, `voices inspect`, `status`, `queue`, `paths` and `doctor` show readable text in a terminal. Piping or redirecting stdout produces one line of JSON. Use `--json` for indented JSON or `--plain` to keep the terminal layout in a file or pager.
+
+```sh
+kirika models list
+kirika voices list | jq -r '.voices[]'
+kirika status --json
+kirika queue --plain | less
+```
+
+If a script reads the text from `paths`, `doctor` or `voices inspect`, add `--plain` or switch to parsing JSON. HTTP and MCP responses keep their existing formats.
+
 ## Guides
 
 - [Install and maintain Kirika](docs/setup.md) — models, languages, storage and removal
 - [Customize notifications](docs/notifications.md) — priorities, voices, pronunciation and quiet hours
-- [Create a voice](docs/voices.md) — Higgs and Qwen references, previews and [full Qwen fine-tuning on CPU or CUDA](docs/voices.md#full-supervised-fine-tuning)
+- [Create a voice](docs/voices.md) — recordings, [prompt-based design](docs/voices.md#design-a-voice), [emotional references](docs/voices.md#fill-missing-expressions) and [full Qwen fine-tuning on CPU or CUDA](docs/voices.md#full-supervised-fine-tuning)
 - [Listen on a laptop](docs/remote.md) — client setup, SSH and headless servers
 - [Connect Codex or Claude Code](docs/agents.md) — MCP registration and the voice notification skill
 - [Use the HTTP API](docs/http.md) — curl examples, endpoints, streaming and safe retries

@@ -1,4 +1,6 @@
 //! Model identity is independent of the filename and execution backend.
+pub const CUSTOM_SMALL: &str = "qwen3-tts-12hz-0.6b-customvoice-q8_0.gguf";
+pub const CUSTOM_LARGE: &str = "qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf";
 pub const QWEN_FILE: &str = "qwen3-tts-12hz-0.6b-base-q8_0.gguf";
 pub const HIGGS_FILE: &str = "higgs-audio-v3-tts-4b-q8_0.gguf";
 pub const MULTILINGUAL_FILE: &str = "kokoro-82m-multilingual-q8_0.gguf";
@@ -82,6 +84,31 @@ mod catalog {
         let contains = |name: &[u8]| data.windows(name.len()).any(|v| v == name);
         Ok(contains(b"g2p/ja.json")
             .then(|| contains(b"unidic/dicrc") && contains(b"unidic/sys.dic")))
+    }
+
+    // audio.cpp bundles config.json in recent Qwen GGUFs. Reject known
+    // incompatible checkpoints, leaving unrecognized layouts to the worker.
+    pub fn check_qwen_instructions(path: &Path, expected: &str) -> Result<()> {
+        let data = header(path)?;
+        let text = String::from_utf8_lossy(&data);
+        let field = |key: &str| {
+            text.split(key).skip(1).find_map(|line| {
+                line.trim_start()
+                    .strip_prefix(':')?
+                    .trim_start()
+                    .strip_prefix('"')?
+                    .split('"')
+                    .next()
+            })
+        };
+        if let Some(kind) = field("\"tts_model_type\"") {
+            ensure!(kind == expected, "expected Qwen {expected}, got {kind}");
+        }
+        ensure!(
+            field("\"tts_model_size\"") != Some("0b6"),
+            "Qwen instruction control requires a 1.7B checkpoint"
+        );
+        Ok(())
     }
 
     fn header(path: &Path) -> Result<Vec<u8>> {
@@ -185,6 +212,23 @@ mod catalog {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn instruction_modes_reject_mismatched_qwen_variants() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model.gguf");
+        fs::write(
+            &path,
+            br#"GGUF{"tts_model_type":"custom_voice","tts_model_size":"0b6"}"#,
+        )?;
+        assert!(check_qwen_instructions(&path, "custom_voice").is_err());
+        fs::write(
+            &path,
+            br#"GGUF{"tts_model_type": "voice_design","tts_model_size": "1b7"}"#,
+        )?;
+        assert!(check_qwen_instructions(&path, "custom_voice").is_err());
+        check_qwen_instructions(&path, "voice_design")
+    }
 
     #[test]
     fn reads_tagged_family_without_trusting_the_filename() -> anyhow::Result<()> {

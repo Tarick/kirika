@@ -1,5 +1,5 @@
 //! CPU inference for Silero VAD and the sherpa-onnx SenseVoiceSmall export.
-//! Only the importer loads the shared runtime, from its own tools directory.
+//! Only offline voice preparation and verification load the shared runtime.
 use crate::{audio::RATE, validate_text, voices::EMOTIONS};
 use anyhow::{Context, Result, ensure};
 use kaldi_fbank::{FbankOptions, WindowType, compute_fbank};

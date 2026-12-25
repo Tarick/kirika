@@ -40,8 +40,30 @@ pub(crate) struct Client {
 pub(crate) struct Desktop {
     #[command(flatten)]
     pub common: Common,
-    #[command(flatten)]
+    #[command(flatten, next_help_heading = "Manual configuration")]
+    pub manual: Manual,
+    #[command(flatten, next_help_heading = "Local setup")]
     pub local: Local,
+}
+
+#[cfg(feature = "server")]
+#[derive(Args, Default)]
+pub(crate) struct Manual {
+    /// Validate and save settings using existing files, without installing or downloading anything.
+    #[arg(long, conflicts_with_all = ["portable", "models_dir", "codex", "claude", "with_import", "startup", "systemd"])]
+    pub configure_only: bool,
+    /// Path to a CUDA-enabled audio.cpp worker.
+    #[arg(long, requires = "configure_only")]
+    pub cuda_engine: Option<PathBuf>,
+    /// Path to a Vulkan-enabled audio.cpp worker.
+    #[arg(long, requires = "configure_only")]
+    pub vulkan_engine: Option<PathBuf>,
+    /// Default speaker for a Qwen CustomVoice GGUF.
+    #[arg(long, requires_all = ["configure_only", "model"], conflicts_with = "voice", value_parser = crate::speech::voice_name)]
+    pub speaker: Option<String>,
+    /// Enable emotion instructions for a compatible Qwen CustomVoice speaker.
+    #[arg(long, requires = "speaker")]
+    pub speaker_instructions: bool,
 }
 
 // Collect the actual fields, including nested flattened groups. A newly added
@@ -66,6 +88,9 @@ fn argument_ids<T: Args>() -> Vec<clap::Id> {
 pub(crate) struct Options {
     #[arg(skip)]
     pub role: Role,
+    #[cfg(feature = "server")]
+    #[arg(skip)]
+    pub manual: Manual,
     #[command(flatten)]
     pub common: Common,
     /// Relocate managed weights and update the saved model path.
@@ -101,11 +126,11 @@ pub(crate) struct Common {
 
 #[derive(Args, Default, PartialEq)]
 pub(crate) struct Local {
-    /// Choose the speech model. Auto recomputes the hardware recommendation.
+    /// Choose the speech model. Auto recommends hardware during installation or detects a supplied GGUF.
     #[cfg(feature = "server")]
     #[arg(long, value_enum)]
     pub model_family: Option<Choice>,
-    /// Existing reference voice for Qwen3 Base or Higgs.
+    /// Existing reference for Qwen3 Base or Higgs, or a Kokoro preset with --configure-only.
     #[cfg(feature = "server")]
     #[arg(long, value_parser=crate::speech::voice_name)]
     pub voice: Option<String>,
@@ -158,16 +183,26 @@ impl From<Setup> for Options {
                 ..Default::default()
             },
             #[cfg(feature = "server")]
-            Some(Mode::Local(Desktop { common, local })) => Self {
+            Some(Mode::Local(Desktop {
+                common,
+                manual,
+                local,
+            })) => Self {
                 role: Role::Desktop,
                 common,
+                manual,
                 local,
                 ..Default::default()
             },
             #[cfg(feature = "server")]
-            Some(Mode::Headless(Desktop { common, local })) => Self {
+            Some(Mode::Headless(Desktop {
+                common,
+                manual,
+                local,
+            })) => Self {
                 role: Role::Headless,
                 common,
+                manual,
                 local,
                 ..Default::default()
             },

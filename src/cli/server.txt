@@ -3,37 +3,43 @@ kirika bench  --backend --device --help|-h --home --out --pipewire --trials
 kirika cancel  --help|-h --home --port --server --token-file <id>!
 kirika completions(hidden)  --help|-h --home <shell>!
 kirika config  --help|-h --home --playback --reset --server --token-file
-kirika doctor  --backend --device --headless --help|-h --home --json --playback --port --server --token-file
-kirika doctor local  --backend --device --headless --help|-h --home --json
-kirika doctor remote  --help|-h --home --json --playback --port --server --token-file
-kirika import-voice  --audio-stream --help|-h --home --keep-dataset --language --name! --source! --tools-dir
-kirika init  --add-language --backend --check-installation(hidden) --cuda-engine --device --engine --help|-h --home --language-voice --languages --model --model-family --seed --speaker --voice --vulkan-engine
-kirika inspect-voice  --emotion --help|-h --home --json --preview <name>
+kirika doctor  --backend --device --headless --help|-h --home --json --plain --playback --port --server --token-file
+kirika doctor local  --backend --device --headless --help|-h --home --json --plain
+kirika doctor remote  --help|-h --home --json --plain --playback --port --server --token-file
 kirika mcp  --help|-h --home --no-start --playback --port --server --token-file
+kirika models  --help|-h --home
+kirika models add  --alias --download --help|-h --home --model --model-family --prefix --speaker --speaker-instructions --trained --voice <id>!
+kirika models inspect  --help|-h --home --json --plain <id>!
+kirika models list  --help|-h --home --json --plain
+kirika models remove  --help|-h --home <id>!
 kirika mute  --for --help|-h --home --port --server --token-file
 kirika notify  --emotion --event-id --expires-in --group --help|-h --home --language --output --pitch --playback --port --priority --profile --server --sfx --speed --style --token-file --voice --volume --wait <text>!
-kirika paths  --help|-h --home --json
-kirika queue  --help|-h --home --port --server --token-file
+kirika paths  --help|-h --home --json --plain
+kirika queue  --help|-h --home --json --plain --port --server --token-file
 kirika repair  --help|-h --home
 kirika serve  --backend --bind|--host --device --headless --help|-h --home --idle-unload --isolated-dir --on-demand(hidden) --port --queue-capacity
 kirika serve simulate  --bind|--host --headless --help|-h --home --playback-ms --port --queue-capacity --simulate-failure --synthesis-ms
 kirika setup  --add-language --backend --claude --codex --device --engine --help|-h --home --language-voice --languages --model --model-family --models-dir --move-home --move-models --playback --portable --server --startup --systemd --token-file --voice --with-import --yes|-y
 kirika setup client  --claude --codex --help|-h --home --models-dir --playback --portable --server --token-file --yes|-y
-kirika setup headless  --add-language --backend --claude --codex --device --engine --help|-h --home --language-voice --languages --model --model-family --models-dir --portable --startup --systemd --voice --with-import --yes|-y
-kirika setup local  --add-language --backend --claude --codex --device --engine --help|-h --home --language-voice --languages --model --model-family --models-dir --portable --startup --systemd --voice --with-import --yes|-y
+kirika setup headless  --add-language --backend --claude --codex --configure-only --cuda-engine --device --engine --help|-h --home --language-voice --languages --model --model-family --models-dir --portable --speaker --speaker-instructions --startup --systemd --voice --vulkan-engine --with-import --yes|-y
+kirika setup local  --add-language --backend --claude --codex --configure-only --cuda-engine --device --engine --help|-h --home --language-voice --languages --model --model-family --models-dir --portable --speaker --speaker-instructions --startup --systemd --voice --vulkan-engine --with-import --yes|-y
 kirika shutdown  --help|-h --home
 kirika speak  --backend --device --emotion --help|-h --home --language --output --pitch --profile --seed --sfx --speed --style --voice --volume <text>!
-kirika status  --help|-h --home --port --server --token-file <id>
+kirika status  --help|-h --home --json --plain --port --server --token-file <id>
 kirika stop  --help|-h --home --port --server --token-file
 kirika uninstall  --confirm-voices --dry-run --help|-h --home --purge --remove-models --yes|-y
 kirika unmute  --help|-h --home --port --server --token-file
 kirika update  --help|-h --home
 kirika voices  --help|-h --home
+kirika voices create  --attempts --backend --candidates --description --designer --device --emotions --engine --fill-missing --generator --help|-h --higgs-model --home --language --model --seed --tools-dir --verify-base <name>!
 kirika voices default  --backend --device --help|-h --home <name>!
-kirika voices export  --converter --help|-h --home --method --model --quant <name>!
-kirika voices import  --audio-stream --help|-h --home --keep-dataset --language --source! --tools-dir <name>!
-kirika voices inspect  --emotion --help|-h --home --json --preview <name>
-kirika voices list  --help|-h --home --json --port --server --token-file
+kirika voices delete  --dry-run --help|-h --home --method --trained-only --yes|-y <name>!
+kirika voices enrich  --attempts --backend --device --emotions --engine --generator --help|-h --higgs-model --home --language --missing-emotions --seed --tools-dir --verify-base <name>!
+kirika voices export  --alias --converter --help|-h --home --method --model --quant --register <name>!
+kirika voices import  --attempts --audio-stream --backend --device --emotions --fill-missing --generator --help|-h --higgs-model --home --keep-dataset --language --source! --tools-dir --verify-base <name>!
+kirika voices inspect  --emotion --help|-h --home --json --plain --preview <name>
+kirika voices list  --help|-h --home --json --local --plain --port --remote --server --token-file
 kirika voices preview  --emotion --help|-h --home <name>
 kirika voices train  --base --epochs --help|-h --home --learning-rate --method --model --train-device --trainer <name>!
+kirika voices verify  --backend --base! --device --help|-h --home --language --min-similarity --synthesize --tools-dir <name>!
 kirika warmup  --help|-h --home --port --server --token-file

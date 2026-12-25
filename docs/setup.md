@@ -141,15 +141,24 @@ Setup excludes shared system memory from its dedicated VRAM estimate. With `--ba
 
 Use `--device` with a unique description substring, worker device name or PCI address. Prefer a PCI address such as `0000:01:00.0` to identify the same card across workers with different indexes. Multiple matching devices cause an error. Use `--device auto` to clear a selector. Selecting CPU also clears a saved GPU selector. You cannot specify CPU with a GPU device.
 
-`setup`, `init` and `voices default` save inference settings. Backend options on `serve`, standalone `speak`, `bench` or local `doctor` checks apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed. To register both workers and enable automatic selection on an existing installation, run
+`setup` and `voices default` save inference settings. Backend options on `serve`, standalone `speak`, `bench` or local `doctor` checks apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed.
+
+## Configure existing files
+
+Stop the service first. Use `setup local --configure-only` on a desktop or `setup headless --configure-only` to skip the PipeWire check. Both commands run without prompts and use existing files. They skip installation, downloads, shell completions, startup changes and agent integrations. You can run them directly from a checkout or update a managed installation.
+
+For example, to configure a [local Higgs model](manual-install.md) and both workers, run
 
 ```sh
-kirika init --backend auto \
+kirika setup local --configure-only --backend auto \
+  --model .local/models/higgs-audio-v3-tts-4b-q8_0.gguf \
   --cuda-engine .local/cuda/audiocpp_server \
   --vulkan-engine .local/portable/audiocpp_server
 ```
 
-You can supply just one worker. The legacy `--engine` path applies to any backend without a dedicated path. Repeating `init` preserves omitted settings and reuses the existing voice.
+You can supply just one worker. Use `--engine` for backends without a dedicated path. Omit the paths on subsequent runs to reuse the saved files. For example, `kirika setup headless --configure-only --backend cpu` switches an existing server to CPU. For [Qwen CustomVoice](voices.md#packaged-speakers) use `--model` with `--speaker` and optionally `--speaker-instructions`.
+
+Setup checks the worker, tests speech for the selected languages, prepares the spoken error cache and creates a private token if needed. It replaces `config.toml` only after the checks pass. A fresh Higgs setup generates a neutral `test` reference by default. Use `--voice NAME` to select an existing reference or [create another voice](voices.md#add-a-named-voice) separately.
 
 ## Storage and unattended setup
 

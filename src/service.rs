@@ -277,7 +277,7 @@ async fn confirm(
 }
 
 async fn voices(State(queue): State<Queue>) -> Json<Value> {
-    Json(json!(queue.catalog.as_ref()))
+    Json(queue.catalog.voice_catalog())
 }
 
 fn parse(body: &[u8], voices: &[String]) -> Result<Speech, Failure> {
@@ -354,7 +354,7 @@ fn submit(
     if !json_content {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected_json");
     }
-    let input = parse(&body, &queue.catalog.voices);
+    let input = parse(&body, &queue.catalog.list.voices);
     let problem = input.as_ref().err().copied();
     let mut keys = headers.get_all(IDEMPOTENCY_KEY).iter();
     let retry = if let Some(key) = keys.next() {
@@ -382,8 +382,7 @@ fn submit(
             .delivery
             .apply(&mut speech)
             .map_err(|_| Failure::InvalidRequest)?;
-        queue.catalog.resolve(&mut speech)?;
-        Ok(speech)
+        queue.catalog.resolve(speech)
     });
     let problem = input.as_ref().err().copied();
     let receipt = match queue.submit(input, retry, playback, confirm) {

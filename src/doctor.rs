@@ -1,6 +1,6 @@
 //! Read-only diagnostics for the effective HTTP route and the desktop setup.
 use crate::{
-    cli::{Doctor, DoctorMode, Route},
+    cli::{Doctor, DoctorMode, Format, Route},
     client::Client,
     process,
     protocol::Playback,
@@ -45,10 +45,10 @@ impl Report {
         }
     }
 
-    fn print(self, json: bool) -> Result<()> {
+    fn print(self, format: Format) -> Result<()> {
         let ok = self.checks.iter().all(|check| check.status != "failed");
-        if json {
-            println!("{}", json!({"ok": ok, "checks": self.checks}));
+        if format != Format::Plain {
+            format.print(&json!({"ok": ok, "checks": self.checks}));
         } else {
             for check in self.checks {
                 println!(
@@ -72,20 +72,20 @@ pub async fn run(opts: Doctor) -> Result<()> {
         local,
     } = opts;
     let mut report = Report::default();
-    let json = match mode {
+    let output = match mode {
         Some(DoctorMode::Remote(checks)) => {
             remote(&checks.route, &mut report).await;
-            checks.json
+            checks.output
         }
         #[cfg(feature = "server")]
-        Some(DoctorMode::Local { checks, json }) => {
+        Some(DoctorMode::Local { checks, output }) => {
             desktop(
                 |path| crate::Config::read(path, &checks.inference, false),
                 checks.headless,
                 &mut report,
             )
             .await;
-            json
+            output
         }
         None => {
             remote(&http.route, &mut report).await;
@@ -96,10 +96,10 @@ pub async fn run(opts: Doctor) -> Result<()> {
                 &mut report,
             )
             .await;
-            http.json
+            http.output
         }
     };
-    report.print(json)
+    report.print(output.format())
 }
 
 async fn remote(route: &Route, report: &mut Report) {
@@ -290,7 +290,7 @@ async fn pipewire(check: &'static str, report: &mut Report) {
 pub(crate) async fn candidate(cfg: &crate::Config, headless: bool) -> Result<()> {
     let mut report = Report::default();
     desktop(|_| Ok(cfg.clone()), headless, &mut report).await;
-    report.print(false)
+    report.print(Format::Plain)
 }
 
 #[cfg(feature = "server")]
@@ -328,6 +328,34 @@ async fn desktop(
                 "ok",
                 format!("Validated settings for {}", path.display()),
             );
+            let worker_config = &cfg;
+            let registry = if !cfg.models.is_empty()
+                || cfg.default_voice.is_some()
+                || cfg.qwen_speaker.is_some()
+            {
+                match crate::registry::Registry::load(&cfg) {
+                    Ok(registry) => {
+                        report.add(
+                            "voice_catalog",
+                            "ok",
+                            format!(
+                                "{} models, {} voices, default {}",
+                                registry.models.len(),
+                                registry.list.voices.len(),
+                                registry.list.default_voice
+                            ),
+                        );
+                        Some(registry)
+                    }
+                    Err(error) => {
+                        report.record("voice_catalog", Err(error));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let cfg = registry.as_ref().map_or(&cfg, |r| &r.default_entry().cfg);
             let model = model_file(&cfg.model).and_then(|msg| {
                 cfg.model_family.check(&cfg.model)?;
                 Ok(format!("{} • {msg}", cfg.model_family.spec().id))
@@ -360,7 +388,8 @@ async fn desktop(
             }
             if check_cache {
                 report.record("fallback_cache", (|| {
-                    ensure!(Cache::complete(&cfg)?, "Missing or invalid fallback audio for this model and voice. Run kirika init to rebuild it");
+                    let mode = if headless { "headless" } else { "local" };
+                    ensure!(Cache::complete(cfg)?, "Missing or invalid fallback audio for this model and voice. Run kirika setup {mode} --configure-only to rebuild it");
                     Ok("All fallback audio is present and valid".into())
                 })());
             } else {
@@ -377,7 +406,7 @@ async fn desktop(
                         .is_none_or(|device| !device.trim().is_empty()),
                     "Empty device selector. Set a GPU name, PCI address or --device auto"
                 );
-                let runtime = Runtime::resolve(&cfg).await?;
+                let runtime = Runtime::resolve(worker_config).await?;
                 Ok(format!(
                     "Requested {:?}, using {} device {} ({})",
                     cfg.backend,
@@ -387,8 +416,9 @@ async fn desktop(
                 ))
             };
             let cpu = matches!(
-                cfg.backend
-                    .effective(cfg.model_family, cfg.device.as_deref()),
+                worker_config
+                    .backend
+                    .effective(worker_config.model_family, worker_config.device.as_deref()),
                 Ok(crate::backend::Mode::Cpu)
             );
             report.record(if cpu { "worker_cpu" } else { "worker_gpu" }, runtime.await);
@@ -431,7 +461,7 @@ pub(crate) fn model_file(path: &std::path::Path) -> Result<String> {
     };
     check().with_context(|| {
         format!(
-            "Check {} or run kirika init --model with a valid GGUF",
+            "Check {} or run kirika setup --model with a valid GGUF",
             path.display()
         )
     })?;
@@ -444,9 +474,8 @@ pub struct Inspect {
     /// Installed voice name. Omit for the configured default.
     #[arg(value_parser = crate::speech::voice_name)]
     name: Option<String>,
-    /// Show the reference details, transcripts and import metadata as JSON.
-    #[arg(long)]
-    json: bool,
+    #[command(flatten)]
+    output: crate::cli::Output,
     /// Play the reference locally through PipeWire.
     #[arg(long)]
     preview: bool,
@@ -471,13 +500,13 @@ impl From<Preview> for Inspect {
             name: opts.name,
             emotion: opts.emotion,
             preview: true,
-            json: false,
+            output: crate::cli::Output::PLAIN,
         }
     }
 }
 
 #[cfg(feature = "server")]
-mod files {
+pub(crate) mod files {
     use super::*;
     use crate::{audio, validate_text};
     use std::{
@@ -519,6 +548,7 @@ mod files {
     #[derive(Serialize)]
     pub struct Reference {
         wav: String,
+        pub(super) provenance: Option<crate::voices::Manifest>,
         pub seconds: f64,
         pub transcript: String,
         #[serde(skip)]
@@ -558,6 +588,7 @@ mod files {
         ensure!(peak >= audio::THRESHOLD, "Silent reference");
         Ok(Reference {
             wav: wav.display().to_string(),
+            provenance: crate::voices::Manifest::read(dir)?,
             seconds: f64::from(frames) / f64::from(audio::RATE),
             transcript: transcript.trim().into(),
             pcm,
@@ -582,7 +613,7 @@ fn voice_directory(name: Option<&str>) -> Result<std::path::PathBuf> {
     }
     let config = xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml");
     let text = files::read_text(&config, 64 * 1024)
-        .context("Set up a default with kirika init or specify an installed voice name")?;
+        .context("Set up a default with kirika setup or specify an installed voice name")?;
     let config: DefaultVoice =
         toml::from_str(&text).context("Read the configured default voice")?;
     Ok(config.voice_dir)
@@ -598,8 +629,15 @@ fn present_reference(
         Ok(reference) => {
             if !json {
                 println!(
-                    "{label}  {:.2} s  {:?}",
-                    reference.seconds, reference.transcript
+                    "{label}  {:.2} s  {:?}  ({})",
+                    reference.seconds,
+                    reference.transcript,
+                    match reference.provenance.as_ref().map(|m| &m.origin) {
+                        Some(crate::voices::Origin::Recording) => "recorded",
+                        Some(crate::voices::Origin::Design { .. }) => "designed",
+                        Some(crate::voices::Origin::Generated { .. }) => "generated",
+                        None => "legacy",
+                    }
                 );
             }
             serde_json::json!({"ok": true, "reference": reference})
@@ -619,68 +657,66 @@ pub async fn inspect(opts: Inspect) -> Result<()> {
     use serde_json::{Map, Value, json};
     use std::io::ErrorKind;
 
+    let format = opts.output.format();
+    let as_json = format != Format::Plain;
     let config = crate::xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml");
     let saved = files::read_text(&config, 64 * 1024)
         .ok()
         .and_then(|text| toml::from_str::<crate::Config>(&text).ok());
+    let mut selected = None;
     if let Some(cfg) = &saved
-        && let Some(speaker) = &cfg.qwen_speaker
-        && opts.name.as_ref().is_none_or(|n| n == speaker)
-        && !opts.preview
+        && (!cfg.models.is_empty()
+            || cfg.model_family == crate::Family::Kokoro
+            || cfg.qwen_speaker.is_some())
     {
-        if opts.json {
-            println!(
-                "{}",
-                json!({"voice":speaker,"model_family":"qwen3-tts","packaged":true})
-            );
-        } else {
-            println!("Qwen3 packaged speaker {}", speaker.escape_debug());
-        }
-        return Ok(());
-    }
-    if let Some(cfg) = &saved
-        && cfg.model_family == crate::Family::Kokoro
-        && opts
-            .name
-            .as_deref()
-            .is_none_or(|name| crate::voices::kokoro_language(name).is_ok())
-    {
-        let name = opts.name.as_deref().unwrap_or(&cfg.kokoro_voice);
-        let lang = crate::voices::kokoro_language(name)?;
-        let issue = if lang == "ja" {
-            crate::voices::japanese_error(cfg)?
-        } else {
-            None
-        };
-        ensure!(
-            !opts.preview,
-            "Kokoro voices have no reference recording. Use kirika speak --voice {name} with sample text."
-        );
-        if opts.json {
-            println!(
-                "{}",
-                json!({"voice":name,"language":lang,"model_family":"kokoro","built_in":true,"available":issue.is_none(),"reason":issue.map(|e| e.detail())})
-            );
-        } else {
-            println!("Kokoro built-in voice {name} ({lang})");
-            if let Some(reason) = issue {
-                println!("Unavailable. {}", reason.detail());
+        let catalog = crate::registry::Registry::load(cfg)?;
+        let name = opts.name.as_deref().unwrap_or(&catalog.list.default_voice);
+        if let Ok((entry, native)) = catalog.lookup(name) {
+            if let Some(reference) = entry.library.presets.get(native) {
+                selected = reference
+                    .voice_ref
+                    .parent()
+                    .map(std::path::Path::to_path_buf);
+            } else if entry.cfg.model_family == crate::Family::Kokoro {
+                let lang = crate::voices::kokoro_language(native)?;
+                let issue = entry.list.unavailable.get(native);
+                ensure!(
+                    !opts.preview,
+                    "Kokoro voices have no reference recording. Use kirika speak --voice {name} with sample text."
+                );
+                if as_json {
+                    format.print(&json!({"voice":name,"model":entry.id,"language":lang,"model_family":"kokoro","built_in":true,"available":issue.is_none(),"reason":issue.map(|e| e.detail())}));
+                } else {
+                    println!("Kokoro built-in voice {name} ({lang})");
+                    if let Some(reason) = issue {
+                        println!("Unavailable. {}", reason.detail());
+                    }
+                }
+                return Ok(());
+            } else if !opts.preview {
+                if as_json {
+                    format.print(&json!({"voice":name,"model":entry.id,"model_family":"qwen3-tts","packaged":true,"speaker":native}));
+                } else {
+                    println!("Qwen3 packaged speaker {name} ({} / {native})", entry.id);
+                }
+                return Ok(());
+            } else {
+                // A trained speaker may still have the original reference installed.
+                selected = Some(crate::voices::installed(native)?);
             }
         }
-        return Ok(());
     }
-    let dir = voice_directory(
-        opts.name
-            .as_deref()
-            .or_else(|| saved.as_ref()?.qwen_speaker.as_deref()),
-    )?;
-    if !opts.json {
+    let dir = match selected {
+        Some(path) => path,
+        None => voice_directory(opts.name.as_deref())?,
+    };
+    if !as_json {
         println!("Voice {}", dir.display().to_string().escape_debug());
     }
     let base = inspect_reference(&dir, opts.preview && opts.emotion.is_none());
     let mut references = Map::new();
     let mut valid = base.is_ok();
-    references.insert("base".into(), present_reference("base", &base, opts.json));
+    references.insert("base".into(), present_reference("base", &base, as_json));
     let mut preview = if opts.preview && opts.emotion.is_none() {
         Some(base)
     } else {
@@ -702,7 +738,7 @@ pub async fn inspect(opts: Inspect) -> Result<()> {
                 )),
             };
             valid &= result.is_ok();
-            references.insert(label.into(), present_reference(label, &result, opts.json));
+            references.insert(label.into(), present_reference(label, &result, as_json));
             if selected {
                 preview = Some(result);
             }
@@ -720,7 +756,7 @@ pub async fn inspect(opts: Inspect) -> Result<()> {
     };
     if let Err(error) = variant_result {
         valid = false;
-        if !opts.json {
+        if !as_json {
             println!("emotions  {}", format!("{error:#}").escape_debug());
         }
         references.insert("emotions_error".into(), json!(format!("{error:#}")));
@@ -747,6 +783,28 @@ pub async fn inspect(opts: Inspect) -> Result<()> {
         }
     };
 
+    let missing: Vec<_> = EMOTIONS
+        .iter()
+        .copied()
+        .filter(|label| references.get(*label).is_none_or(|v| v["ok"] != true))
+        .collect();
+    let status = if !valid {
+        "invalid"
+    } else if missing.is_empty() {
+        "complete"
+    } else {
+        "partial"
+    };
+    if !as_json {
+        println!(
+            "References: {status}. Base + {}/{} expressions.",
+            EMOTIONS.len() - missing.len(),
+            EMOTIONS.len()
+        );
+        if !missing.is_empty() {
+            println!("Missing: {}", missing.join(", "));
+        }
+    }
     let playback = async {
         if let Some(label) = opts
             .preview
@@ -761,18 +819,16 @@ pub async fn inspect(opts: Inspect) -> Result<()> {
         Ok(())
     };
     let preview_result: Result<()> = playback.await;
-    if opts.json {
-        println!(
-            "{}",
-            json!({
-                "ok": valid && preview_result.is_ok(),
-                "directory": dir.display().to_string(),
-                "references": references,
-                "metadata": metadata,
-                "metadata_error": metadata_error,
-                "preview_error": preview_result.as_ref().err().map(|e| format!("{e:#}"))
-            })
-        );
+    if as_json {
+        format.print(&json!({
+            "ok": valid && preview_result.is_ok(),
+            "directory": dir.display().to_string(),
+            "references": references,
+            "status":status, "missing_emotions":missing,
+            "metadata": metadata,
+            "metadata_error": metadata_error,
+            "preview_error": preview_result.as_ref().err().map(|e| format!("{e:#}"))
+        }));
     } else if let Some(error) = metadata_error {
         println!("metadata  {}", error.escape_debug());
     } else if let Some(selected) = metadata["selected"].as_object() {

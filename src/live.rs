@@ -8,8 +8,7 @@ use crate::{
     private_dir,
     protocol::Playback,
     queue::{Failure, Phase, Progress, Readiness},
-    speech::Speech,
-    voices::Library,
+    registry::{Registry, Resolved},
 };
 use anyhow::{Context, Result};
 use serde_json::json;
@@ -22,8 +21,7 @@ use std::{
 };
 
 pub struct Live {
-    cfg: Config,
-    pub voices: Library,
+    pub voices: std::sync::Arc<Registry>,
     runtime: Runtime,
     worker: Option<Worker>,
     cache: Option<Cache>,
@@ -36,7 +34,7 @@ pub struct Live {
 
 impl Live {
     pub async fn new(cfg: Config, isolated: Option<PathBuf>, headless: bool) -> Result<Self> {
-        let voices = Library::configured(&cfg, true)?;
+        let voices = std::sync::Arc::new(Registry::load(&cfg)?);
         let runtime = Runtime::resolve(&cfg).await?;
         let log_dir = crate::paths::logs()?;
         private_dir(&log_dir)?;
@@ -47,7 +45,6 @@ impl Live {
                 .context("provide a new directory for isolated PipeWire recordings")?;
         }
         Ok(Self {
-            cfg,
             voices,
             runtime,
             worker: None,
@@ -71,9 +68,12 @@ impl Live {
             "unavailable"
         };
         let mut runtime = json!(self.runtime);
-        runtime["model_family"] = json!(self.cfg.model_family);
-        runtime["default_voice"] = json!(self.voices.default_voice);
-        runtime["requested_backend"] = json!(self.cfg.backend);
+        runtime["model_family"] = json!(self.voices.default_entry().cfg.model_family);
+        runtime["default_voice"] = json!(self.voices.list.default_voice);
+        runtime["requested_backend"] = json!(self.voices.default_entry().cfg.backend);
+        runtime["default_model"] = json!(self.voices.default_entry().id);
+        runtime["registered_models"] = json!(self.voices.models.len());
+        runtime["max_loaded_models"] = json!(self.voices.default_entry().cfg.max_loaded_models);
         runtime["output"] = json!(if self.headless {
             "headless"
         } else if self.isolated.is_some() {
@@ -102,9 +102,9 @@ impl Live {
     }
 
     async fn load(&mut self) -> Result<()> {
-        let worker = Worker::start(&self.cfg, &self.runtime, Some(&self.voices)).await?;
+        let worker = Worker::registered(&self.voices, &self.runtime).await?;
         worker.warmup().await?;
-        let cache = Cache::prepare(&self.cfg, &worker).await?;
+        let cache = Cache::prepare(&self.voices.default_entry().cfg, &worker).await?;
         self.idle = false;
         self.worker = Some(worker);
         self.cache = Some(cache);
@@ -211,7 +211,7 @@ impl Live {
         }
     }
 
-    pub async fn process(&mut self, input: Result<Speech, Failure>, mut progress: Progress<'_>) {
+    pub async fn process(&mut self, input: Result<Resolved, Failure>, mut progress: Progress<'_>) {
         let mut timing = Timing::default();
         let result = match input {
             Err(problem) => Err(problem),
@@ -292,15 +292,15 @@ impl Live {
 
     async fn speak(
         &self,
-        speech: &Speech,
+        request: &Resolved,
         progress: &mut Progress<'_>,
         timing: &mut Timing,
     ) -> Result<(), Failure> {
+        let speech = &request.speech;
         let Some(worker) = self.worker.as_ref() else {
             progress.update(|job| job.diagnostic = Some("worker_unavailable"));
             return Err(Failure::SynthesisFailed);
         };
-        let preset = self.voices.preset(speech);
         for (index, part) in crate::delivery::segments(&speech.text)
             .into_iter()
             .enumerate()
@@ -310,14 +310,14 @@ impl Live {
                 // failure without taking the desktop's PipeWire sink offline.
                 break;
             }
-            let prompt = speech.prompt(part, index == 0);
+            let plan = self.voices.plan(request, part, index == 0);
             let mut player = self.player(timing.start, progress.playback);
             let mut playing = None;
             let mut failed_output = false;
             let mut pending = Vec::new();
             let synthesis = Instant::now();
             let result = worker
-                .synthesize(&prompt, preset, speech.language.as_deref(), 42, |bytes| {
+                .render(plan, 42, |bytes| {
                     // Do not send empty/silent output to PipeWire. Once a playable
                     // buffer is available, inference and playback proceed together.
                     if playing.is_none() {

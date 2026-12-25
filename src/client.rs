@@ -1,5 +1,6 @@
 //! The CLI and stdio adapter share a fixed HTTP destination and a reloadable token.
 use crate::{
+    cli::{Format, output},
     private_dir, process,
     protocol::{
         ACK_HEADER, DEFAULT_PORT, DRAIN_TIMEOUT, IDEMPOTENCY_KEY, JOB_HEADER, PCM_ARGS, PCM_TYPE,
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fmt, fs,
-    io::{self, ErrorKind, IsTerminal, Write},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -514,35 +515,97 @@ impl Client {
         Ok((status, job))
     }
 
-    pub async fn list_voices(&self, json: bool) -> Result<()> {
-        if !json && !io::stdout().is_terminal() {
-            return self.print(RequestKind::Voices).await;
-        }
-        let (status, body) = self.request(RequestKind::Voices).await?;
-        if json || !status.is_success() {
-            println!("{body:#}");
-            ensure!(status.is_success(), "Kirika HTTP {status}");
-        } else {
-            let catalog: VoiceCatalog =
-                serde_json::from_value(body).context("invalid voice catalog from Kirika")?;
-            print!("{catalog}");
-        }
-        Ok(())
-    }
-
     // MCP reserves stdout for JSON-RPC. Only the CLI prints the HTTP response.
     pub async fn print(&self, command: RequestKind) -> Result<()> {
+        self.display(command, Format::Compact).await
+    }
+
+    pub async fn display(&self, command: RequestKind, format: Format) -> Result<()> {
         let notify = matches!(command, RequestKind::Notify { .. });
+        let voices = matches!(command, RequestKind::Voices);
+        let queue = matches!(command, RequestKind::Queue);
         let (status, body) = self.request(command).await?;
-        println!("{body}");
+        let failed = notify && !body["error"].is_null();
+        if status.is_success() && voices {
+            print_voices(body, format)?;
+        } else if format == Format::Plain && status.is_success() && queue {
+            print_queue(body)?;
+        } else {
+            format.print(&body);
+        }
         ensure!(status.is_success(), "Kirika HTTP {status}");
-        ensure!(!notify || body["error"].is_null(), "Kirika speech failed");
+        ensure!(!failed, "Kirika speech failed");
         Ok(())
     }
 }
 
+pub(crate) fn print_voices(body: Value, format: Format) -> Result<()> {
+    if format == Format::Plain {
+        let catalog: VoiceCatalog =
+            serde_json::from_value(body).context("invalid voice catalog from Kirika")?;
+        print!("{catalog}");
+    } else {
+        format.print(&body);
+    }
+    Ok(())
+}
+
+fn print_queue(mut body: Value) -> Result<()> {
+    let pending = body["pending"]
+        .as_array()
+        .context("invalid queue from Kirika")?;
+    let active = body.get("active").filter(|job| !job.is_null());
+    let rows: Vec<_> = active
+        .into_iter()
+        .chain(pending)
+        .map(|job| {
+            [
+                output::cell(&job["id"]),
+                output::cell(&job["state"]),
+                output::cell(&job["priority"]),
+                output::cell(&job["playback"]),
+                output::cell(&job["position"]),
+                output::cell(&job["estimated_wait_ms"]),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        println!("Queue is empty.");
+    } else {
+        print!(
+            "{}",
+            output::table(
+                [
+                    "ID",
+                    "STATE",
+                    "PRIORITY",
+                    "PLAYBACK",
+                    "POSITION",
+                    "WAIT (ms)"
+                ],
+                rows
+            )
+        );
+    }
+    body["active"] = Value::Null;
+    body["pending"] = Value::Null;
+    println!();
+    Format::Plain.print(&body);
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct VoiceDetail {
+    model: String,
+    #[serde(default)]
+    family: String,
+    source: String,
+}
+
 #[derive(Deserialize)]
 struct VoiceCatalog {
+    #[serde(default)]
+    details: BTreeMap<String, VoiceDetail>,
     default_voice: String,
     voices: Vec<String>,
     #[serde(default)]
@@ -560,12 +623,17 @@ impl fmt::Display for VoiceCatalog {
         for voice in &self.voices {
             let language = self.languages.get(voice).map_or("", String::as_str);
             let reason = self.unavailable.get(voice).map(String::as_str);
+            let heading = self
+                .details
+                .get(voice)
+                .map(|d| (d.family.as_str(), d.model.as_str(), d.source.as_str()));
             groups
-                .entry((language, reason))
+                .entry((heading, language, reason))
                 .or_insert_with(Vec::new)
-                .push(voice);
+                .push(voice.as_str());
         }
-        for ((language, reason), voices) in groups {
+        let mut previous = None;
+        for ((heading, language, reason), voices) in groups {
             let label = match language {
                 "en-us" => "English (US)",
                 "en-gb" => "English (UK)",
@@ -579,7 +647,29 @@ impl fmt::Display for VoiceCatalog {
                 "" => "Voices",
                 other => other,
             };
-            write!(f, "\n{}", label.escape_debug())?;
+            if let Some((family, model, source)) = heading {
+                if heading != previous || language.is_empty() {
+                    writeln!(f)?;
+                    if !family.is_empty() {
+                        write!(f, "{} · ", output::family_name(family).escape_debug())?;
+                    }
+                    let source = if source == "builtin" {
+                        "built-in"
+                    } else {
+                        source
+                    };
+                    write!(f, "{} · {}", model.escape_debug(), source.escape_debug())?;
+                }
+                if !language.is_empty() {
+                    if heading != previous {
+                        writeln!(f)?;
+                    }
+                    write!(f, "{}", label.escape_debug())?;
+                }
+            } else {
+                write!(f, "\n{}", label.escape_debug())?;
+            }
+            previous = heading;
             if let Some(reason) = reason {
                 let detail = match reason {
                     "missing_unidic" => "missing UniDic",
@@ -589,23 +679,22 @@ impl fmt::Display for VoiceCatalog {
                 write!(f, " (unavailable: {})", detail.escape_debug())?;
             } else if let Some(default) = self.language_voices.get(language)
                 && default != &self.default_voice
-                && voices.contains(&default)
+                && voices.contains(&default.as_str())
             {
                 write!(f, " (default: {})", default.escape_debug())?;
             }
-            let mut width = 0;
-            for voice in voices {
-                let name = voice.escape_debug().to_string();
-                if width == 0 || width + 2 + name.len() > 80 {
-                    writeln!(f)?;
-                    width = 0;
-                }
-                write!(f, "  {name}")?;
-                width += 2 + name.len();
-            }
-            writeln!(f)?;
+            writeln!(f, "\n{}", output::names(voices, Some(&self.default_voice)))?;
         }
-        Ok(())
+        write!(f, "\n{}", output::count(self.voices.len(), "voice"))?;
+        if !self.details.is_empty() {
+            let models: std::collections::BTreeSet<_> =
+                self.details.values().map(|d| &d.model).collect();
+            write!(f, " · {}", output::count(models.len(), "model"))?;
+        }
+        if !self.unavailable.is_empty() {
+            write!(f, " · {} unavailable", self.unavailable.len())?;
+        }
+        writeln!(f)
     }
 }
 
@@ -679,9 +768,27 @@ mod tests {
         }))?;
         let listing = catalog.to_string();
         assert!(listing.starts_with("Default voice: af_heart\n"));
-        assert!(listing.contains("English (US)\n  af_heart  am_echo"));
+        assert!(listing.contains("English (US)\n  af_heart ★  am_echo"));
         assert!(listing.contains("English (UK) (default: bf_lily)"));
         assert!(listing.contains("Japanese (unavailable: missing UniDic)\n  jf_alpha  jm_kumo"));
+        assert!(listing.ends_with("5 voices · 2 unavailable\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn voice_list_groups_public_names_by_model_and_source() -> Result<()> {
+        let catalog: VoiceCatalog = serde_json::from_value(json!({
+            "default_voice":"reader","voices":["vivian","reader","serena"],
+            "details":{
+                "vivian":{"family":"qwen3-tts","model":"custom","source":"builtin"},
+                "serena":{"family":"qwen3-tts","model":"custom","source":"builtin"},
+                "reader":{"family":"qwen3-tts","model":"local","source":"trained"}
+            }
+        }))?;
+        let listing = catalog.to_string();
+        assert!(listing.contains("Qwen3-TTS · custom · built-in\n  vivian  serena"));
+        assert!(listing.contains("Qwen3-TTS · local · trained\n  reader ★"));
+        assert!(listing.ends_with("3 voices · 2 models\n"));
         Ok(())
     }
 

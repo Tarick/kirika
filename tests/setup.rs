@@ -36,6 +36,24 @@ fn ok(cmd: &mut Command) -> Result<Output> {
 }
 
 #[test]
+fn paths_selects_compact_json_for_pipes_and_honors_output_flags() -> Result<()> {
+    let temp = tempdir()?;
+    let paths = |args: &[&str]| -> Result<String> {
+        let mut cmd = run(temp.path(), BIN, &["paths"]);
+        Ok(String::from_utf8(ok(cmd.args(args))?.stdout)?)
+    };
+    let compact = paths(&[])?;
+    let pretty = paths(&["--json"])?;
+    let info: Value = serde_json::from_str(&compact)?;
+    assert_eq!(compact, format!("{info}\n"));
+    assert_eq!(pretty, format!("{info:#}\n"));
+    let plain = paths(&["--plain"])?;
+    assert!(plain.contains("Config") && plain.contains(info["config"].as_str().unwrap()));
+    assert!(!plain.contains('\u{1b}'));
+    Ok(())
+}
+
+#[test]
 fn setup_reuses_the_installed_client_and_merges_only_explicit_changes() -> Result<()> {
     let temp = tempdir()?;
     let root = temp.path();

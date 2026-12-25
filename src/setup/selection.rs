@@ -20,7 +20,7 @@ pub enum Choice {
 }
 
 impl Choice {
-    fn family(self) -> Option<Family> {
+    pub(super) fn family(self) -> Option<Family> {
         match self {
             Self::Auto => None,
             Self::Higgs => Some(Family::Higgs),
@@ -298,22 +298,9 @@ fn recorded_family(m: &Manifest, choice: Option<Choice>) -> Result<Option<Family
 }
 
 pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
-    let saved = desktop::saved(&m.paths)?;
+    let saved = desktop::saved(&m.paths.config)?;
     let saved_family = saved.as_ref().map(|c| c.model_family);
-    let mut cfg = saved.unwrap_or_else(|| Config {
-        model_family: Family::Higgs,
-        qwen_speaker: None,
-        kokoro_voice: crate::voices::kokoro_default(),
-        languages: Vec::new(),
-        kokoro_voices: Default::default(),
-        backend: Mode::Auto,
-        engine: None,
-        cuda_engine: None,
-        vulkan_engine: None,
-        device: None,
-        voice_dir: m.paths.data.join("voices/test"),
-        model: PathBuf::new(),
-    });
+    let mut cfg = saved.unwrap_or_else(|| Config::fresh(&m.paths.data));
     cfg.configure_languages(&o.local.languages)?;
     if saved_family.is_none()
         && !o.common.yes
@@ -518,12 +505,22 @@ pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
             || o.local.voice.is_some()
         {
             cfg.qwen_speaker = None;
+            cfg.speaker_instructions = false;
+        }
+        if family == Family::Qwen
+            && let Some(path) = selected.as_ref().filter(|p| p.is_file())
+        {
+            cfg.model = path.clone();
+            cfg.discover_speakers()?;
         }
         if let Some(name) = &o.local.voice {
             ensure!(family != Family::Kokoro, "use --language-voice for Kokoro");
-            cfg.select_voice(name, false)?;
+            cfg.select_voice(name)?;
         }
-        if family == Family::Qwen && cfg.qwen_speaker.is_none() {
+        if family == Family::Qwen
+            && cfg.qwen_speaker.is_none()
+            && !cfg.missing_legacy_reference()?
+        {
             crate::voices::Reference::load(&cfg.voice_dir)
                 .context("Qwen3 Base needs a reference. Run kirika voices import NAME --source PATH, then setup --model-family qwen3-tts --voice NAME")?;
         }

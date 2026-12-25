@@ -445,6 +445,85 @@ fn mecab(m: &mut Manifest) -> Result<()> {
     m.save()
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Download {
+    Kokoro,
+    KokoroMultilingual,
+    Higgs,
+    QwenBase,
+    #[value(name = "qwen-custom-0.6b")]
+    CustomSmall,
+    #[value(name = "qwen-custom-1.7b")]
+    CustomLarge,
+}
+
+pub fn download_model(package: Download) -> Result<PathBuf> {
+    let (_guard, mut m) =
+        manifest::tracked_installation()?.context("managed downloads require kirika setup")?;
+    let (family, spec) = match package {
+        Download::Kokoro => (Family::Kokoro, *Family::Kokoro.spec()),
+        Download::KokoroMultilingual => (Family::Kokoro, model::MULTILINGUAL),
+        Download::Higgs => (Family::Higgs, *Family::Higgs.spec()),
+        Download::QwenBase => (Family::Qwen, *Family::Qwen.spec()),
+        Download::CustomSmall => (
+            Family::Qwen,
+            model::Model {
+                file: model::CUSTOM_SMALL,
+                directory: "Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF",
+                size: 1_710_439_392,
+                sha256: "7ab6102b0192cc140473334ff69eaabb862b78e3472ee824419092f21859416d",
+                description: "Qwen3-TTS 0.6B CustomVoice Q8",
+                license: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+                ..*Family::Qwen.spec()
+            },
+        ),
+        Download::CustomLarge => (
+            Family::Qwen,
+            model::Model {
+                file: model::CUSTOM_LARGE,
+                directory: "Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF",
+                size: 2_817_055_200,
+                sha256: "c8ac3f94b6e73f137c0e7ecc9270bc8faec7a476ff799b87e48844d1d0987ac3",
+                description: "Qwen3-TTS 1.7B CustomVoice Q8",
+                license: "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+                ..*Family::Qwen.spec()
+            },
+        ),
+    };
+    eprintln!(
+        "{} • {} MiB • {}",
+        spec.description,
+        spec.size >> 20,
+        spec.license
+    );
+    weights(&mut m, None, family, &spec)
+}
+
+pub fn ensure_worker_family(cfg: &Config, family: Family) -> Result<()> {
+    if family != Family::Qwen {
+        return Ok(());
+    }
+    if let Some((_guard, mut m)) = manifest::tracked_installation()? {
+        for (name, cuda) in [("cuda", true), ("vulkan", false)] {
+            let exe = m
+                .paths
+                .data
+                .join("engines")
+                .join(name)
+                .join("audiocpp_server");
+            if m.files.contains_key(&exe)
+                && [&cfg.engine, &cfg.cuda_engine, &cfg.vulkan_engine]
+                    .into_iter()
+                    .flatten()
+                    .any(|path| path == &exe)
+            {
+                worker(&mut m, cuda, family)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn weights(
     m: &mut Manifest,
     selected: Option<PathBuf>,
@@ -472,20 +551,33 @@ fn weights(
         );
     } else {
         // Preserve the old Higgs partial path so interrupted upgrades resume safely.
-        let suffix = if spec.file == MULTILINGUAL_FILE {
-            "-multilingual"
-        } else if family == Family::Kokoro {
-            "-kokoro"
-        } else if family == Family::Qwen {
-            "-qwen"
-        } else {
-            ""
+        let (repository, suffix) = match spec.file {
+            model::CUSTOM_SMALL => (
+                "https://huggingface.co/estebanstifli/audio.cpp-gguf/resolve/ebba44113306dc996012876fda7ea0f0bd21b8f0",
+                "-custom-small",
+            ),
+            model::CUSTOM_LARGE => (
+                "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/b0cc520b36ebcf0434a97184224a670677379895",
+                "-custom-large",
+            ),
+            _ => (
+                WEIGHTS,
+                if spec.file == MULTILINGUAL_FILE {
+                    "-multilingual"
+                } else if family == Family::Kokoro {
+                    "-kokoro"
+                } else if family == Family::Qwen {
+                    "-qwen"
+                } else {
+                    ""
+                },
+            ),
         };
         let part = dir.join(format!(".kirika-{}{suffix}.part", m.installation_id));
         download(
             m,
             &part,
-            &format!("{WEIGHTS}/{}/{}", spec.directory, spec.file),
+            &format!("{repository}/{}/{}", spec.directory, spec.file),
             spec.sha256,
             spec.size,
         )?;
@@ -498,8 +590,8 @@ fn weights(
     Ok(path)
 }
 
-pub fn saved(p: &Paths) -> Result<Option<Config>> {
-    let file = p.config.join("config.toml");
+pub fn saved(config_dir: &Path) -> Result<Option<Config>> {
+    let file = config_dir.join("config.toml");
     if absent(&file)? {
         return Ok(None);
     }
@@ -557,7 +649,16 @@ pub async fn prepare(m: &mut Manifest, plan: selection::Plan) -> Result<Config> 
                 .as_ref()
                 .is_none_or(|p| m.files.contains_key(p) || p == &expected && !p.exists())
             {
-                match worker(m, cuda, cfg.model_family) {
+                let needs_qwen = cfg.models.iter().any(|r| r.family == Family::Qwen);
+                match worker(
+                    m,
+                    cuda,
+                    if needs_qwen {
+                        Family::Qwen
+                    } else {
+                        cfg.model_family
+                    },
+                ) {
                     Ok(path) => *slot = Some(path),
                     Err(e) if auto_gpu && slot.is_none() => {
                         eprintln!(
@@ -640,63 +741,6 @@ pub async fn prepare(m: &mut Manifest, plan: selection::Plan) -> Result<Config> 
     }
     m.save()?;
     Ok(cfg)
-}
-
-pub fn initialize(m: &Manifest, cfg: &Config) -> Result<()> {
-    let child = || {
-        let mut cmd = Command::new(&m.paths.executable);
-        cmd.env_remove("KIRIKA_MODEL")
-            .env_remove("KIRIKA_MODELS_DIR");
-        if let Some(home) = &m.paths.home {
-            cmd.arg("--home").arg(home);
-        }
-        cmd
-    };
-    let mut init = child();
-    init.arg("init")
-        .arg("--check-installation")
-        .arg(if m.headless { "headless" } else { "desktop" })
-        .arg("--languages")
-        .arg(cfg.languages.join(","))
-        .arg("--model-family")
-        .arg(cfg.model_family.spec().id)
-        .arg("--model")
-        .arg(&cfg.model)
-        .arg("--backend")
-        .arg(match cfg.backend {
-            Mode::Auto => "auto",
-            Mode::Cpu => "cpu",
-            Mode::Gpu => "gpu",
-            Mode::Cuda => "cuda",
-            Mode::Vulkan => "vulkan",
-        })
-        .arg("--device")
-        .arg(cfg.device.as_deref().unwrap_or("auto"));
-    if cfg.model_family == Family::Kokoro {
-        for lang in &cfg.languages {
-            init.arg("--language-voice")
-                .arg(format!("{lang}={}", cfg.voice_for(lang)?));
-        }
-    }
-    if let Some(speaker) = &cfg.qwen_speaker {
-        init.arg("--speaker").arg(speaker);
-    } else if matches!(cfg.model_family, Family::Qwen | Family::Higgs)
-        && cfg.voice_dir.parent() == Some(m.paths.data.join("voices").as_path())
-        && let Some(name) = cfg.voice_dir.file_name().and_then(|s| s.to_str())
-        && crate::speech::voice_name(name).is_ok()
-    {
-        init.arg("--voice").arg(name);
-    }
-    for (key, value) in [
-        ("--engine", &cfg.engine),
-        ("--cuda-engine", &cfg.cuda_engine),
-        ("--vulkan-engine", &cfg.vulkan_engine),
-    ] {
-        if let Some(path) = value {
-            init.arg(key).arg(path);
-        }
-    }
-    checked(&mut init).context("initialize and validate local speech")
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ Start [the service](notifications.md#run-the-http-service) before making request
 
 ## Send a notification
 
-Every endpoint requires `Authorization: Bearer <token>`. The first `init` or `serve` creates a private token file, which the CLI and MCP adapter read automatically. The following example uses curl and `jq`. It passes the authorization header through stdin, submits one job and looks up its state.
+Every endpoint requires `Authorization: Bearer <token>`. Local setup, headless setup and `serve` create a private token file if needed. The CLI and MCP adapter read it automatically. The following example uses curl and `jq`. It passes the authorization header through stdin, submits one job and looks up its state.
 
 ```sh
 kirika_url=http://127.0.0.1:8765
@@ -31,8 +31,8 @@ job_id=$(printf '%s\n' "$receipt" | jq -er '.id') &&
 | Endpoint | Behavior |
 | --- | --- |
 | `GET /health` | The HTTP process is responding and identifies its mode. |
-| `GET /ready` | Returns `200` when ready and `503` during warm-up or an outage. Check `model`, `voice`, `fallback_cache` and `audio` for the cause. Live mode includes the active model family, device and backend. |
-| `GET /v1/voices` | Returns `voices` and `default_voice` for this server. No recordings, paths or transcripts are sent. |
+| `GET /ready` | Returns `200` when ready and `503` during warm-up or an outage. Check `model`, `voice`, `fallback_cache` and `audio` for the cause. Live mode includes the default model ID and family, registered model count, resident model limit, device and backend. |
+| `GET /v1/voices` | Returns `voices` and `default_voice`. With multiple registered models, `details` maps each public name to its model ID, family, source and supported expressive controls. Requests still select only a `voice`. No recordings, paths or transcripts are sent. |
 | `POST /v1/speak` | `202` confirms queue admission. Send nonempty plain `text` and any [optional speech settings](notifications.md#voices-and-delivery). The entire JSON body is limited to 16 KiB. |
 | `POST /v1/speak/stream` | Send the same JSON to stream raw PCM. Set `X-Kirika-Playback: both` to include server playback. The default for this endpoint is `client`. |
 | `POST /v1/jobs/{id}/playback` | Confirm client playback for a stream requested with `X-Kirika-Ack: 1`. Returns the final job. |

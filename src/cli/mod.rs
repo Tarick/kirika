@@ -4,6 +4,11 @@ mod doctor;
 #[cfg(feature = "server")]
 mod local;
 #[cfg(feature = "server")]
+mod models;
+#[cfg(feature = "server")]
+pub(crate) use models::ModelCommand;
+pub(crate) mod output;
+#[cfg(feature = "server")]
 pub(crate) mod server;
 pub(crate) mod setup;
 mod shared;
@@ -17,7 +22,8 @@ use clap::{Args, Parser, Subcommand};
 pub(crate) use compat::parse_cli;
 pub(crate) use doctor::{Doctor, DoctorMode};
 #[cfg(feature = "server")]
-pub(crate) use local::{Bench, Init};
+pub(crate) use local::Bench;
+pub(crate) use output::{Format, Output};
 pub(crate) use setup::Setup;
 #[cfg(feature = "server")]
 pub(crate) use shared::Inference;
@@ -26,9 +32,9 @@ pub(crate) use speech::Notify;
 #[cfg(feature = "server")]
 pub(crate) use speech::Speak;
 use std::path::PathBuf;
+pub(crate) use voices::VoiceCommand;
 #[cfg(feature = "server")]
-pub(crate) use voices::{DefaultVoice, Import, ImportVoice};
-pub(crate) use voices::{List, VoiceCommand};
+pub(crate) use voices::{DefaultVoice, DeleteVoice, Import};
 
 #[derive(Parser)]
 #[command(version)]
@@ -47,13 +53,13 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
-    /// Install this binary, configure storage and prepare optional components.
+    /// Install Kirika or configure local speech with existing files.
     Setup(Box<Setup>),
     /// Write a completion script for this build.
     #[command(hide = true)]
     Completions(Completions),
     /// Print the resolved installation and storage locations.
-    Paths(Paths),
+    Paths(Output),
     /// Preview or remove files owned by this installation.
     Uninstall(crate::setup::Removal),
     /// Check managed files and restore missing components.
@@ -61,11 +67,9 @@ pub(crate) enum Action {
     /// Install a new release from GitHub.
     Update,
     #[cfg(feature = "server")]
-    /// Configure local speech and initialize the default voice.
-    Init(Init),
-    #[cfg(feature = "server")]
-    /// Build a local voice from one speaker's recordings. Stop serve first.
-    ImportVoice(ImportVoice),
+    /// Manage additional models and their public voice names. Stop serve before changes.
+    #[command(subcommand)]
+    Models(ModelCommand),
     #[cfg(feature = "server")]
     /// Serve local speech over HTTP. Use "serve simulate" for silent tests.
     Serve(server::Serve),
@@ -76,16 +80,13 @@ pub(crate) enum Action {
     #[cfg(feature = "server")]
     /// Shut down the local HTTP service started on demand by MCP.
     Shutdown,
-    /// List server voices or manage local voice recordings and training.
+    /// List available voices or manage local voice recordings and training.
     #[command(subcommand)]
     Voices(VoiceCommand),
     /// Check local setup, credentials and server connectivity.
     Doctor(Doctor),
-    #[cfg(feature = "server")]
-    /// Inspect local voice references and optionally preview a recording.
-    InspectVoice(crate::doctor::Inspect),
     /// List active and pending notifications without exposing message text.
-    Queue(Http),
+    Queue(List),
     /// Cancel a queued or active notification.
     Cancel(Cancel),
     /// Stop the current notification and clear pending speech.
@@ -112,12 +113,6 @@ pub(crate) enum Action {
 #[derive(Args)]
 pub(crate) struct Completions {
     pub shell: clap_complete::Shell,
-}
-
-#[derive(Args)]
-pub(crate) struct Paths {
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Args)]
@@ -153,8 +148,18 @@ pub(crate) struct Mute {
 }
 
 #[derive(Args)]
+pub(crate) struct List {
+    #[command(flatten)]
+    pub http: Http,
+    #[command(flatten)]
+    pub output: Output,
+}
+
+#[derive(Args)]
 pub(crate) struct Status {
     #[command(flatten)]
     pub http: Http,
+    #[command(flatten)]
+    pub output: Output,
     pub id: Option<String>,
 }

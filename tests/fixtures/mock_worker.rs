@@ -69,7 +69,13 @@ async fn speech(Json(request): Json<Value>) -> Response {
     }
 
     // 200 ms of non-silent mono PCM16, long enough to exercise prebuffering.
-    let frames = if input.starts_with("Good morning.") {
+    let frames = if input.starts_with("Good morning.")
+        || request["options"]["instruct"].is_string()
+        || (input.starts_with("<|emotion:")
+            && env::var_os("MOCK_REFERENCE").is_some()
+            && (env::var_os("MOCK_SHORT_ANGER").is_none()
+                || !input.starts_with("<|emotion:anger|>")))
+    {
         24_000
     } else {
         4800
@@ -112,12 +118,22 @@ async fn serve() -> Result<()> {
         if let Some(default) = model["default_voice_preset"].as_str() {
             let preset = &model["voice_presets"][default];
             ensure!(preset["voice_ref"].is_string() && preset["reference_text"].is_string());
-        } else {
+        } else if model.get("default_voice_preset").is_some() {
             ensure!(model["default_voice_preset"]["voice_id"].is_string());
             ensure!(model.get("voice_presets").is_none());
         }
     } else if config.is_some() {
         ensure!(model["id"] == "higgs" && model["family"] == "higgs_audio_tts");
+    }
+    let models = config
+        .as_ref()
+        .map(|c| c["models"].clone())
+        .unwrap_or_else(|| json!([]));
+    if models.as_array().is_some_and(|v| v.len() > 1) {
+        let cfg = config.as_ref().unwrap();
+        ensure!(
+            cfg["lazy_load"] == true && cfg["max_loaded_models"].as_u64().is_some_and(|n| n > 0)
+        );
     }
     let app = Router::new()
         .route(
@@ -126,7 +142,7 @@ async fn serve() -> Result<()> {
         )
         .route(
             "/v1/models",
-            get(move || async move { Json(json!({"data":[model]})) }),
+            get(move || async move { Json(json!({"data":models})) }),
         )
         .route("/v1/audio/speech", post(speech));
 

@@ -8,10 +8,142 @@ fn valid_command_tree() {
 }
 
 #[test]
+fn configuration_and_voice_generation_are_separate_commands() -> Result<()> {
+    let parse = |args: &str| parse_cli(["kirika"].into_iter().chain(args.split_whitespace()));
+    for args in [
+        "init",
+        "init --voice test",
+        "setup --configure-only",
+        "setup client --configure-only",
+        "setup headless --cuda-engine worker",
+        "setup local --configure-only --seed 77",
+        "setup local --configure-only --voice ../unsafe",
+        "setup headless --configure-only --speaker Vivian",
+        "setup local --configure-only --speaker-instructions",
+        "setup local --configure-only --model m --speaker Vivian --voice test",
+        "voices create demo",
+        "voices create demo --designer qwen-voicedesign",
+        "voices create demo --designer qwen3-tts-1.7b-voicedesign",
+    ] {
+        assert!(parse(args).is_err(), "{args}");
+    }
+    for arg in [
+        "--portable",
+        "--models-dir dir",
+        "--codex",
+        "--claude",
+        "--with-import",
+        "--startup manual",
+        "--systemd",
+    ] {
+        assert!(
+            parse(&format!("setup headless --configure-only {arg}")).is_err(),
+            "{arg}"
+        );
+    }
+    #[cfg(feature = "server")]
+    for args in [
+        "setup local --configure-only --cuda-engine cuda --vulkan-engine vulkan",
+        "setup headless --configure-only --model m --speaker Vivian --speaker-instructions",
+        "voices create demo --designer higgs --seed 77",
+        "voices create demo --designer higgs --emotions all",
+        "voices create demo --description narrator",
+        "voices create demo --designer qwen3-tts-1.7b-voicedesign --description narrator",
+    ] {
+        parse(args)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn voice_listing_has_one_cli_spelling() {
     assert!(Cli::try_parse_from(["kirika", "voices", "list", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["kirika", "list-voices"]).is_err());
     assert!(Cli::try_parse_from(["kirika", "voice", "list"]).is_err());
+}
+
+#[test]
+fn voice_listing_rejects_conflicting_sources() {
+    let parse = |args: &str| {
+        parse_cli(
+            ["kirika", "voices", "list"]
+                .into_iter()
+                .chain(args.split_whitespace()),
+        )
+    };
+    for flag in ["--local", "--remote"] {
+        assert_eq!(parse(flag).is_ok(), cfg!(feature = "server"));
+    }
+    for args in [
+        "--remote",
+        "--server host",
+        "--port 9000",
+        "--token-file /tmp/token",
+    ] {
+        assert!(parse(&format!("--local {args}")).is_err());
+    }
+}
+
+#[test]
+fn local_import_and_inspection_require_the_voices_subcommand() {
+    let parse = |args: &str| parse_cli(["kirika"].into_iter().chain(args.split_whitespace()));
+    for args in [
+        "voices import demo --source .",
+        "voices import --emotions all --fill-missing --source . --language ja --backend cpu demo",
+        "--backend gpu voices import demo --source . --fill-missing",
+        "voices import demo --source . --higgs-model model.gguf --backend gpu --device auto",
+        "voices verify demo --base dir --synthesize hello --backend cpu",
+        "voices inspect demo --json",
+    ] {
+        assert_eq!(parse(args).is_ok(), cfg!(feature = "server"), "{args}");
+    }
+    for args in [
+        "import-voice --name demo --source .",
+        "inspect-voice demo --json",
+        "voices import --name demo --source .",
+        "voices import demo --source . --emotions all --device cuda0",
+        "voices import demo --source . --fill-missing --backend invalid",
+        "voices verify demo --base dir --backend gpu",
+        "voices verify demo --base dir --device auto",
+    ] {
+        assert!(parse(args).is_err(), "{args}");
+    }
+}
+
+#[test]
+fn report_commands_accept_one_output_override() -> Result<()> {
+    for command in [
+        "voices list",
+        "queue",
+        "status",
+        "status job",
+        "paths",
+        "doctor",
+        "doctor remote",
+        #[cfg(feature = "server")]
+        "doctor local",
+        #[cfg(feature = "server")]
+        "models list",
+        #[cfg(feature = "server")]
+        "models inspect custom",
+        #[cfg(feature = "server")]
+        "voices inspect",
+    ] {
+        let args = || ["kirika"].into_iter().chain(command.split_whitespace());
+        parse_cli(args().chain(["--plain"]))?;
+        parse_cli(args().chain(["--json"]))?;
+        let err = parse_cli(args().chain(["--plain", "--json"]))
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{command}"
+        );
+    }
+    assert!(parse_cli(["kirika", "stop", "--plain"]).is_err());
+    assert!(parse_cli(["kirika", "mcp", "--json"]).is_err());
+    Ok(())
 }
 
 #[test]
@@ -88,14 +220,23 @@ fn help_and_parsing_scope_shared_options_to_the_commands_that_use_them() {
         for command in ["setup local", "setup headless", "doctor local"] {
             check(command, inference);
         }
-        for command in ["init", "bench", "voices default"] {
+        for command in [
+            "bench",
+            "voices default",
+            "voices create",
+            "voices enrich",
+            "voices import",
+            "voices verify",
+        ] {
             check(command, inference);
         }
         for command in [
             "shutdown",
-            "import-voice",
-            "inspect-voice",
-            "voices import",
+            "models list",
+            "models add",
+            "models remove",
+            "models inspect",
+            "voices delete",
             "voices inspect",
             "voices preview",
             "voices train",
@@ -111,6 +252,12 @@ fn option_order_does_not_bypass_validation() -> Result<()> {
     let parse = |args: &str| parse_cli(["kirika"].into_iter().chain(args.split_whitespace()));
     parse("--port=1234 voices --server host list")?;
     parse("--token-file file speak --http hello")?;
+    #[cfg(feature = "server")]
+    {
+        parse("models add demo --download qwen-custom-0.6b")?;
+        parse("models add demo --download qwen-custom-1.7b --speaker-instructions")?;
+        parse("voices export demo --register --alias trained")?;
+    }
     for args in [
         "--playback client voices list",
         "--server host config --reset",
@@ -123,6 +270,17 @@ fn option_order_does_not_bypass_validation() -> Result<()> {
         "--port 1234 config",
         "--playback client speak --http --output x.wav hi",
         "--backend cpu voices import demo --source .",
+        "voices delete demo --method full",
+        "voices create demo --description text --trained-only",
+        "voices train demo --dry-run",
+        "voices export demo --yes",
+        "voices export demo --alias new",
+        "voices train demo --register",
+        "models add demo",
+        "models add demo --model file --download kokoro",
+        "models add demo --download unverified",
+        "models add demo --model file --speaker one --voice two",
+        "notify --model demo hello",
         "--backend cpu setup --client",
         "--device auto serve --simulate",
         "speak --http --backend auto hi",
@@ -157,7 +315,7 @@ fn client_only_commands() -> Result<()> {
     for args in [
         &["init"][..],
         &["voices", "train", "demo"],
-        &["import-voice", "--name", "test", "--source", "."],
+        &["voices", "delete", "demo", "--yes"],
         &["serve"],
         &["bench"],
         &["setup", "--headless"],

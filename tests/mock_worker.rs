@@ -535,6 +535,15 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
     ensure!(voice.is_file() && home.join("config/token").is_file());
     let config = home.join("config/config.toml");
     let previous = fs::read(&config)?;
+    let original_voice = fs::read(&voice)?;
+    let repair = command().arg("repair").output().await?;
+    ensure!(
+        repair.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repair.stderr)
+    );
+    assert_eq!(fs::read(&config)?, previous);
+    assert_eq!(fs::read(&voice)?, original_voice);
     // The optional importer may already have been installed separately.
     // No repeated setup should need curl for these existing components.
     let import = home.join("import");
@@ -644,6 +653,76 @@ fn model_file(path: &Path, family: &str) -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "binds a Unix socket"]
+async fn configure_only_checks_the_selected_mode_without_installing() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let home = root.join("manual");
+    let model = root.join("model.gguf");
+    model_file(&model, "higgs_audio_tts")?;
+    let run = |mode: &str| {
+        let mut cmd = configured(root);
+        cmd.arg("--home")
+            .arg(&home)
+            .args(["setup", mode, "--configure-only"]);
+        cmd
+    };
+    let config = home.join("config/config.toml");
+    let first = run("headless")
+        .args(["--backend", "vulkan", "--vulkan-engine"])
+        .arg(root.join("audiocpp_server"))
+        .arg("--model")
+        .arg(&model)
+        .output()
+        .await?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let saved = fs::read(&config)?;
+    let voice = home.join("voices/test");
+    let wav = fs::read(voice.join("reference.wav"))?;
+    let metadata: toml::Value = toml::from_str(&fs::read_to_string(voice.join("voice.toml"))?)?;
+    assert_eq!(metadata["origin"]["seed"].as_integer(), Some(42));
+    assert!(home.join("config/token").is_file());
+    assert!(home.join("cache/errors").is_dir());
+    assert!(!home.join("state/installation.json").exists());
+    assert!(!home.join("bin").exists());
+    assert!(!home.join("models").exists());
+    assert!(!home.join("engines").exists());
+
+    fs::remove_file(root.join("sink-present"))?;
+    let invalid = run("local").args(["--backend", "cpu"]).output().await?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stdout).contains("desktop_pipewire [failed]"));
+    assert_eq!(fs::read(&config)?, saved);
+    let unknown = run("headless")
+        .args(["--voice", "unknown"])
+        .output()
+        .await?;
+    assert!(!unknown.status.success());
+    assert!(!home.join("voices/unknown").exists());
+    assert_eq!(fs::read(&config)?, saved);
+    let again = run("headless").args(["--backend", "cpu"]).output().await?;
+    ensure!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert_eq!(fs::read(voice.join("reference.wav"))?, wav);
+    assert!(fs::read_to_string(config)?.contains("backend = \"cpu\""));
+    assert_eq!(
+        fs::read_to_string(root.join("requests.jsonl"))?
+            .matches("Good morning.")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "binds Unix and loopback sockets"]
 async fn switch_families_and_keep_the_original_voice() -> Result<()> {
     let tmp = TempDir::new()?;
@@ -659,7 +738,9 @@ async fn switch_families_and_keep_the_original_voice() -> Result<()> {
     let switch = || {
         let mut cmd = configured(root);
         cmd.args([
-            "init",
+            "setup",
+            "headless",
+            "--configure-only",
             "--backend",
             "cpu",
             "--voice",
@@ -756,7 +837,14 @@ async fn switch_families_and_keep_the_original_voice() -> Result<()> {
         serde_json::from_str(log.lines().find(|l| l.contains("Kokoro test")).unwrap())?;
     ensure!(req["voice"] == "am_echo" && req["model"] == "kokoro");
     let restored = configured(root)
-        .args(["init", "--backend", "gpu", "--model"])
+        .args([
+            "setup",
+            "headless",
+            "--configure-only",
+            "--backend",
+            "gpu",
+            "--model",
+        ])
         .arg(root.join("model.gguf"))
         .output()
         .await?;
@@ -1022,14 +1110,23 @@ async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() ->
             voices.join("second").join(file),
         )?;
     }
+    fs::create_dir_all(voices.join("test/emotions/happy"))?;
+    for file in ["reference.wav", "reference.txt"] {
+        fs::copy(
+            voices.join("test").join(file),
+            voices.join("test/emotions/happy").join(file),
+        )?;
+    }
     let model = root.join("base.gguf");
     model_file(&model, "qwen3_tts")?;
     let config = root.join("config/kirika/config.toml");
     let original = fs::read(&config)?;
-    let init = |voice: &str| {
+    let configure = |voice: &str| {
         let mut cmd = configured(root);
         cmd.args([
-            "init",
+            "setup",
+            "headless",
+            "--configure-only",
             "--backend",
             "cpu",
             "--voice",
@@ -1041,9 +1138,9 @@ async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() ->
         .arg(&model);
         cmd
     };
-    ensure!(!init("missing").status().await?.success());
+    ensure!(!configure("missing").status().await?.success());
     ensure!(!voices.join("missing").exists() && fs::read(&config)? == original);
-    ensure!(init("test").status().await?.success());
+    ensure!(configure("test").status().await?.success());
     ensure!(
         configured(root)
             .args(["voices", "default", "second"])
@@ -1058,6 +1155,34 @@ async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() ->
         catalog["default_voice"] == "second"
             && catalog["voices"] == serde_json::json!(["second", "test"])
     );
+    for (name, emotion, ok) in [
+        ("test", "elation", true),
+        ("second", "elation", false),
+        ("test", "anger", false),
+        ("test", "relief", false),
+    ] {
+        let result = configured(root)
+            .args([
+                "speak",
+                "--http",
+                "--port",
+                &port,
+                "--voice",
+                name,
+                "--emotion",
+                emotion,
+                "--output",
+            ])
+            .arg(root.join(format!("{name}-{emotion}.wav")))
+            .arg("Expressive request.")
+            .output()
+            .await?;
+        ensure!(
+            result.status.success() == ok,
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     for (code, ok) in [("ja-JP", true), ("uk", false)] {
         let result = configured(root)
             .args([
@@ -1095,11 +1220,21 @@ async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() ->
     );
     ensure!(!line.contains("voice_ref") && log.matches("完了です。").count() == 1);
 
+    let expressive: Vec<Value> = log
+        .lines()
+        .filter(|line| line.contains("Expressive request."))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    ensure!(
+        expressive.len() == 1
+            && expressive[0]["input"] == "Expressive request."
+            && expressive[0]["voice"] == "test:happy"
+    );
     let custom = root.join("trained.gguf");
     model_file(&custom, "qwen3_tts")?;
     ensure!(
         configured(root)
-            .args(["init", "--model"])
+            .args(["setup", "headless", "--configure-only", "--model"])
             .arg(custom)
             .args(["--speaker", "Sakura"])
             .status()
@@ -1112,5 +1247,797 @@ async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() ->
     ensure!(catalog["voices"] == serde_json::json!(["Sakura"]));
     stop(server).await?;
     ensure!(voices.join("test/reference.wav").exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds a Unix socket"]
+async fn seeded_higgs_creation_preserves_the_qwen_default() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let custom = root.join("custom.gguf");
+    custom_model(&custom)?;
+    let higgs = root.join("model.gguf");
+    model_file(&higgs, "higgs_audio_tts")?;
+    local_command(
+        root,
+        &[
+            "setup",
+            "local",
+            "--configure-only",
+            "--model",
+            custom.to_str().unwrap(),
+            "--speaker",
+            "Vivian",
+            "--speaker-instructions",
+        ],
+    )
+    .await?;
+    local_command(
+        root,
+        &[
+            "models",
+            "add",
+            "generator",
+            "--model",
+            higgs.to_str().unwrap(),
+            "--prefix",
+            "h-",
+        ],
+    )
+    .await?;
+    let config = root.join("config/kirika/config.toml");
+    let saved = fs::read(&config)?;
+    local_command(
+        root,
+        &[
+            "setup",
+            "local",
+            "--configure-only",
+            "--model",
+            custom.to_str().unwrap(),
+        ],
+    )
+    .await?;
+    assert_eq!(fs::read(&config)?, saved);
+    let voices = root.join("data/kirika/voices");
+    let create = |name: &str| {
+        let mut cmd = configured(root);
+        cmd.args([
+            "voices",
+            "create",
+            name,
+            "--designer",
+            "higgs",
+            "--seed",
+            "77",
+        ]);
+        cmd
+    };
+    let invalid = create("invalid")
+        .args(["--description", "ignored"])
+        .output()
+        .await?;
+    assert!(!invalid.status.success() && !voices.join("invalid").exists());
+    let conflict = create("invalid")
+        .arg("--higgs-model")
+        .arg(&higgs)
+        .arg("--model")
+        .arg(&custom)
+        .output()
+        .await?;
+    assert!(!conflict.status.success() && !voices.join("invalid").exists());
+    let first = create("plain").output().await?;
+    ensure!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let result: Value = serde_json::from_slice(&first.stdout)?;
+    assert_eq!(result["variants"], serde_json::json!([]));
+    let base = voices.join("plain");
+    assert!(!base.join("emotions").exists());
+    let metadata: toml::Value = toml::from_str(&fs::read_to_string(base.join("voice.toml"))?)?;
+    assert_eq!(metadata["origin"]["generator"].as_str(), Some("higgs"));
+    assert_eq!(metadata["origin"]["seed"].as_integer(), Some(77));
+    let log = fs::read_to_string(root.join("requests.jsonl"))?;
+    let request: Value = serde_json::from_str(log.lines().last().unwrap())?;
+    assert_eq!(request["model"], "higgs");
+    assert_eq!(request["options"]["seed"], 77);
+    assert!(request.get("voice").is_none() && request["options"].get("instruct").is_none());
+    assert_eq!(
+        request["input"],
+        fs::read_to_string(base.join("reference.txt"))?.trim()
+    );
+    let wav = fs::read(base.join("reference.wav"))?;
+    assert!(!create("plain").output().await?.status.success());
+    assert_eq!(fs::read(base.join("reference.wav"))?, wav);
+
+    let all = || {
+        let mut cmd = create("expressive");
+        cmd.env("MOCK_REFERENCE", "1")
+            .args(["--emotions", "all", "--model"])
+            .arg(&higgs);
+        cmd
+    };
+    let failure = all().env("MOCK_SHORT_ANGER", "1").output().await?;
+    assert!(!failure.status.success() && !voices.join("expressive").exists());
+    let success = all().output().await?;
+    ensure!(
+        success.status.success(),
+        "{}",
+        String::from_utf8_lossy(&success.stderr)
+    );
+    let result: Value = serde_json::from_slice(&success.stdout)?;
+    assert_eq!(result["variants"].as_array().unwrap().len(), 6);
+    let status: Value = serde_json::from_slice(
+        &local_command(root, &["voices", "inspect", "expressive", "--json"]).await?,
+    )?;
+    assert_eq!(status["status"], "complete");
+    assert_eq!(fs::read(config)?, saved);
+    let list: Value =
+        serde_json::from_slice(&local_command(root, &["voices", "list", "--local"]).await?)?;
+    assert_eq!(list["default_voice"], "Vivian");
+    assert_eq!(list["details"]["h-expressive"]["model"], "generator");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds a Unix socket"]
+async fn design_enrich_and_clone_share_private_references() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let config = root.join("config/kirika/config.toml");
+    let original = fs::read(&config)?;
+    let model = root.join("design.gguf");
+    model_file(&model, "qwen3_tts")?;
+    let voice = root.join("data/kirika/voices/designed");
+    let create = || {
+        let mut cmd = configured(root);
+        cmd.args([
+            "voices",
+            "create",
+            "designed",
+            "--description",
+            "A quiet narrator",
+            "--language",
+            "ja",
+            "--seed",
+            "12",
+            "--model",
+        ])
+        .arg(&model);
+        cmd
+    };
+    ensure!(!create().status().await?.success());
+    ensure!(!voice.exists());
+    ensure!(
+        create()
+            .args(["--emotions", "available"])
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(!create().status().await?.success());
+    let base = fs::read(voice.join("reference.wav"))?;
+    let enrich = || {
+        let mut cmd = configured(root);
+        cmd.env("MOCK_REFERENCE", "1")
+            .args(["voices", "enrich", "designed"]);
+        cmd
+    };
+    // The mock produces a short invalid second clip. Neither may be published.
+    ensure!(
+        !enrich()
+            .env("MOCK_SHORT_ANGER", "1")
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(!voice.join("emotions").exists());
+    ensure!(
+        enrich()
+            .args(["--emotions", "happy"])
+            .status()
+            .await?
+            .success()
+    );
+    let pair = voice.join("emotions/happy");
+    let transcript = fs::read_to_string(pair.join("reference.txt"))?;
+    ensure!(!transcript.contains("<|") && transcript.contains("嬉しい"));
+    ensure!(
+        enrich()
+            .args(["--emotions", "happy"])
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(fs::read(&config)? == original && fs::read(voice.join("reference.wav"))? == base);
+    let inspect = configured(root)
+        .args(["voices", "inspect", "designed", "--json"])
+        .output()
+        .await?;
+    let info: Value = serde_json::from_slice(&inspect.stdout)?;
+    ensure!(info["status"] == "partial" && info["missing_emotions"].as_array().unwrap().len() == 5);
+    ensure!(info["references"]["base"]["reference"]["provenance"]["origin"]["kind"] == "design");
+    ensure!(
+        info["references"]["happy"]["reference"]["provenance"]["origin"]["kind"] == "generated"
+    );
+    let log = fs::read_to_string(root.join("requests.jsonl"))?;
+    let first: Value = serde_json::from_str(log.lines().next().unwrap())?;
+    ensure!(
+        first["options"]["instruct"] == "A quiet narrator"
+            && first["options"]["language"] == "ja"
+            && first["options"]["seed"] == 12
+    );
+    ensure!(first.get("voice").is_none());
+    let completed = enrich()
+        .args(["--missing-emotions", "--generator", "higgs"])
+        .output()
+        .await?;
+    ensure!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    let report: Value = serde_json::from_slice(&completed.stdout)?;
+    ensure!(
+        report["generated"].as_array().unwrap().len() == 5
+            && report["missing_emotions"] == serde_json::json!([])
+    );
+    ensure!(fs::read_to_string(pair.join("reference.txt"))? == transcript);
+    ensure!(fs::read(&config)? == original);
+
+    // Keep the active worker fixed while switching the reference preset.
+    fs::write(
+        &config,
+        format!(
+            "model_family = \"qwen3-tts\"\nengine = {:?}\nmodel = {:?}\nbackend = \"cpu\"\nvoice_dir = {:?}\n",
+            root.join("audiocpp_server"),
+            model,
+            voice
+        ),
+    )?;
+    let speak = || {
+        let mut cmd = configured(root);
+        cmd.args(["speak", "--emotion", "enthusiasm", "--output"])
+            .arg(root.join("spoken.wav"))
+            .arg("Tests passed.");
+        cmd
+    };
+    ensure!(speak().status().await?.success());
+    let last = || -> Result<Value> {
+        Ok(serde_json::from_str(
+            fs::read_to_string(root.join("requests.jsonl"))?
+                .lines()
+                .last()
+                .unwrap(),
+        )?)
+    };
+    let body = last()?;
+    ensure!(body["voice"] == "designed:happy" && body["input"] == "Tests passed.");
+    ensure!(body["options"].get("instruct").is_none());
+    let config_text = fs::read_to_string(&config)?;
+    fs::write(&config, format!("{config_text}qwen_speaker = \"Sakura\"\n"))?;
+    let packaged = || {
+        let mut cmd = configured(root);
+        cmd.args(["speak", "--emotion", "anger", "--output"])
+            .arg(root.join("angry.wav"))
+            .arg("Again.");
+        cmd
+    };
+    ensure!(!packaged().status().await?.success());
+    fs::write(
+        &config,
+        format!("{config_text}qwen_speaker = \"Sakura\"\nspeaker_instructions = true\n"),
+    )?;
+    ensure!(packaged().status().await?.success());
+    let body = last()?;
+    ensure!(
+        body["options"]["instruct"] == "Speak with anger."
+            && body["input"] == "Again."
+            && body.get("voice").is_none()
+    );
+    // Packaged speech no longer uses the reference directory. The designer
+    // can reuse its name immediately, including after a complete enrichment.
+    let deleted = configured(root)
+        .args(["voices", "delete", "designed", "--yes"])
+        .output()
+        .await?;
+    ensure!(
+        deleted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    ensure!(!voice.exists());
+    ensure!(
+        create()
+            .args(["--emotions", "available"])
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(voice.join("reference.wav").is_file() && !voice.join("emotions").exists());
+    Ok(())
+}
+
+fn custom_model(path: &Path) -> Result<()> {
+    model_file(path, "qwen3_tts")?;
+    let mut data = fs::read(path)?;
+    let config = br#"{"tts_model_type":"custom_voice","tts_model_size":"1b7","talker_config":{"spk_id":{"vivian":1,"serena":2}}}"#;
+    let mut array = |name: &str, kind: u32, count: u64, payload: &[u8]| {
+        let key = format!("audiocpp.embedded_files.{name}");
+        data.extend((key.len() as u64).to_le_bytes());
+        data.extend(key.as_bytes());
+        data.extend(9u32.to_le_bytes());
+        data.extend(kind.to_le_bytes());
+        data.extend(count.to_le_bytes());
+        data.extend(payload);
+    };
+    let size = config.len() as u64;
+    array(
+        "names",
+        8,
+        1,
+        &[11u64.to_le_bytes().as_slice(), b"config.json"].concat(),
+    );
+    array(
+        "offsets",
+        10,
+        2,
+        &[0u64.to_le_bytes(), size.to_le_bytes()].concat(),
+    );
+    array("data", 0, size, config);
+    fs::write(path, data)?;
+    Ok(())
+}
+
+async fn local_command(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = configured(root).args(args).output().await?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out.stdout)
+}
+
+#[tokio::test]
+async fn deleting_the_last_reference_preserves_the_builtin_default() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let voices = root.join("data/kirika/voices");
+    let mamiko = voices.join("mamiko");
+    fs::rename(voices.join("test"), &mamiko)?;
+    let wav = fs::read(mamiko.join("reference.wav"))?;
+    let custom = root.join("custom.gguf");
+    custom_model(&custom)?;
+    let config = root.join("config/kirika/config.toml");
+    let settings = format!(
+        "model_family='qwen3-tts'\nmodel={:?}\nvoice_dir={mamiko:?}\n\
+         default_voice='aiden'\n[[models]]\nid='custom'\nfamily='qwen3-tts'\n\
+         path={custom:?}\naliases={{serena='aiden'}}\n",
+        root.join("model.gguf")
+    );
+    fs::write(&config, &settings)?;
+    for option in ["--dry-run", "--yes"] {
+        local_command(root, &["voices", "delete", "mamiko", option]).await?;
+        assert_eq!(mamiko.exists(), option == "--dry-run");
+        assert_eq!(fs::read_to_string(&config)?, settings);
+    }
+    let list = ["voices", "list", "--local"];
+    let catalog: Value = serde_json::from_slice(&local_command(root, &list).await?)?;
+    assert_eq!(catalog["default_voice"], "aiden");
+    assert_eq!(catalog["voices"], serde_json::json!(["aiden", "vivian"]));
+
+    let other = voices.join("other");
+    fs::create_dir(&other)?;
+    fs::write(other.join("reference.wav"), wav)?;
+    fs::write(other.join("reference.txt"), "Another voice.")?;
+    fs::write(
+        &config,
+        settings.replace("default_voice='aiden'", "default_voice='other'"),
+    )?;
+    let catalog: Value = serde_json::from_slice(&local_command(root, &list).await?)?;
+    assert_eq!(catalog["default_voice"], "other");
+    assert_eq!(catalog["details"]["other"]["source"], "reference");
+    let blocked = configured(root)
+        .args(["voices", "delete", "other", "--yes"])
+        .output()
+        .await?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8(blocked.stderr)?.contains("default voice"));
+    assert!(other.join("reference.wav").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_registered_reference_and_its_alias_remain_protected() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let config = root.join("config/kirika/config.toml");
+    let original = fs::read_to_string(&config)?;
+    let base = root.join("base.gguf");
+    model_file(&base, "qwen3_tts")?;
+    let custom = root.join("custom.gguf");
+    custom_model(&custom)?;
+    for (binding, reason) in [
+        ("voice='test'", "registered model base"),
+        ("aliases={test='reader'}", "alias reader"),
+    ] {
+        fs::write(
+            &config,
+            format!(
+                "{original}default_voice='vivian'\n[[models]]\nid='custom'\nfamily='qwen3-tts'\npath={custom:?}\n\
+             [[models]]\nid='base'\nfamily='qwen3-tts'\npath={base:?}\nprefix='base-'\n{binding}\n"
+            ),
+        )?;
+        let blocked = configured(root)
+            .args(["voices", "delete", "test", "--yes"])
+            .output()
+            .await?;
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8(blocked.stderr)?.contains(reason));
+        assert!(root.join("data/kirika/voices/test/reference.wav").is_file());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds a Unix socket"]
+async fn reconfiguring_after_a_default_switch_does_not_recreate_the_deleted_voice() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let custom = root.join("custom.gguf");
+    custom_model(&custom)?;
+    local_command(
+        root,
+        &[
+            "models",
+            "add",
+            "qwen3-tts",
+            "--model",
+            custom.to_str().unwrap(),
+        ],
+    )
+    .await?;
+    local_command(root, &["voices", "default", "serena"]).await?;
+    local_command(root, &["voices", "delete", "test", "--yes"]).await?;
+    local_command(root, &["setup", "headless", "--configure-only"]).await?;
+    assert!(!root.join("data/kirika/voices/test").exists());
+    let models: Value = serde_json::from_slice(&local_command(root, &["models", "list"]).await?)?;
+    assert_eq!(models[0]["voices"], serde_json::json!([]));
+    assert_eq!(models[1]["default"], true);
+    let log = fs::read_to_string(root.join("requests.jsonl"))?;
+    let last: Value = serde_json::from_str(log.lines().last().unwrap())?;
+    assert_eq!(last["model"], "qwen3-tts");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "binds Unix and loopback sockets"]
+async fn routes_builtin_reference_and_trained_voices_in_one_service() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let custom = root.join("custom.gguf");
+    custom_model(&custom)?;
+    let trained = root.join("trained.gguf");
+    model_file(&trained, "qwen3_tts")?;
+    let kokoro = root.join("kokoro.gguf");
+    model_file(&kokoro, "kokoro_tts")?;
+    let base = root.join("base.gguf");
+    model_file(&base, "qwen3_tts")?;
+    let add = |id: &str, path: &Path, args: &[&str]| {
+        let mut cmd = configured(root);
+        cmd.args(["models", "add", id, "--model"])
+            .arg(path)
+            .args(args);
+        cmd
+    };
+    ensure!(
+        add("custom", &custom, &["--speaker-instructions"])
+            .status()
+            .await?
+            .success()
+    );
+    let config = root.join("config/kirika/config.toml");
+    let before = fs::read(&config)?;
+    ensure!(
+        !add("trained", &trained, &["--speaker", "test", "--trained"])
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(fs::read(&config)? == before);
+    ensure!(
+        add(
+            "trained",
+            &trained,
+            &["--speaker", "test", "--trained", "--alias", "test=mamiko"]
+        )
+        .status()
+        .await?
+        .success()
+    );
+    ensure!(
+        add("compact", &kokoro, &["--prefix", "ko-"])
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(
+        add("base", &base, &["--prefix", "ref-", "--voice", "test"])
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(
+        configured(root)
+            .args(["voices", "default", "serena"])
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(
+        !configured(root)
+            .args(["models", "remove", "custom"])
+            .status()
+            .await?
+            .success()
+    );
+    fs::write(
+        root.join("config/kirika/notifications.toml"),
+        "[profiles.success]\nvoice='vivian'\n",
+    )?;
+    let (server, port) = start(root, &[]).await?;
+    wait_ready(root, &port).await?;
+    let catalog = cli(root, &port, &["voices", "list"]).await?;
+    let local = configured(root)
+        .args(["voices", "list", "--json"])
+        .output()
+        .await?;
+    assert!(local.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&local.stdout)?, catalog);
+    ensure!(
+        catalog["default_voice"] == "serena" && catalog["details"]["mamiko"]["source"] == "trained"
+    );
+    ensure!(
+        catalog["details"]["vivian"]["model"] == "custom"
+            && catalog["languages"]["ko-af_heart"] == "en-us"
+    );
+    ensure!(
+        !catalog.to_string().contains(root.to_str().unwrap())
+            && !catalog.to_string().contains("synthetic test voice")
+    );
+    let listing = configured(root)
+        .args(["voices", "list", "--port", &port, "--plain"])
+        .output()
+        .await?;
+    ensure!(listing.status.success());
+    let text = String::from_utf8(listing.stdout)?;
+    assert!(text.contains("Qwen3-TTS · custom · built-in\n  serena ★  vivian"));
+    assert!(text.contains("Qwen3-TTS · trained · trained\n  mamiko"));
+    assert!(text.contains("Qwen3-TTS · base · reference\n  ref-test"));
+    assert_eq!(text.matches("Kokoro · compact · built-in").count(), 1);
+    assert!(text.contains("English (US)") && text.contains("ko-af_heart"));
+    assert!(text.ends_with("· 5 models\n") || text.contains("· 5 models ·"));
+    assert!(!text.contains(root.to_str().unwrap()));
+    for (i, (options, model, voice)) in [
+        (
+            vec!["--profile", "success", "--emotion", "anger"],
+            "custom",
+            Some("vivian"),
+        ),
+        (
+            vec!["--voice", "mamiko", "--profile", "success"],
+            "trained",
+            None,
+        ),
+        (vec!["--voice", "ko-af_heart"], "compact", Some("af_heart")),
+        (vec!["--voice", "ref-test"], "base", Some("test")),
+        (vec!["--voice", "test"], "higgs", Some("test")),
+        (vec![], "custom", Some("serena")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = format!("Route number {i}.");
+        let output = configured(root)
+            .args(["notify", "--port", &port])
+            .args(options)
+            .arg("--output")
+            .arg(root.join(format!("{i}.wav")))
+            .arg(&text)
+            .output()
+            .await?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = fs::read_to_string(root.join("requests.jsonl"))?;
+        let req: Value = serde_json::from_str(
+            log.lines()
+                .find(|s| s.contains(&text))
+                .context("missing speech")?,
+        )?;
+        ensure!(
+            req["model"] == model && req["voice"].as_str() == voice,
+            "{req}"
+        );
+        if i == 0 {
+            ensure!(req["options"]["instruct"] == "Speak with anger.");
+        }
+    }
+    ensure!(
+        !configured(root)
+            .args([
+                "notify",
+                "--port",
+                &port,
+                "--voice",
+                "mamiko",
+                "--emotion",
+                "anger",
+                "Reject this."
+            ])
+            .output()
+            .await?
+            .status
+            .success()
+    );
+    stop(server).await?;
+    ensure!(
+        configured(root)
+            .args(["speak", "--voice", "vivian", "--output"])
+            .arg(root.join("standalone.wav"))
+            .arg("Standalone.")
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(
+        configured(root)
+            .args(["models", "remove", "trained"])
+            .status()
+            .await?
+            .success()
+    );
+    ensure!(trained.is_file());
+    Ok(())
+}
+
+#[tokio::test]
+async fn voice_listing_works_offline_and_respects_connection_settings() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let list = || {
+        let mut cmd = configured(root);
+        cmd.args(["voices", "list"]);
+        cmd
+    };
+    let offline = list().output().await?;
+    ensure!(
+        offline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&offline.stderr)
+    );
+    let catalog: Value = serde_json::from_slice(&offline.stdout)?;
+    assert_eq!(catalog["default_voice"], "test");
+    assert!(catalog.get("details").is_none());
+    assert!(!root.join("config/kirika/worker.lock").exists());
+    for args in [
+        &["--remote"][..],
+        &["--port", "9000"],
+        &["--token-file", "/missing"],
+    ] {
+        assert!(!list().args(args).output().await?.status.success());
+    }
+    fs::write(
+        root.join("config/kirika/client.json"),
+        r#"{"server":"localhost:9000"}"#,
+    )?;
+    assert!(!list().output().await?.status.success());
+    let local = list()
+        .args(["--local", "--plain"])
+        .env("KIRIKA_SERVER", "invalid url")
+        .output()
+        .await?;
+    assert!(local.status.success());
+    assert!(String::from_utf8(local.stdout)?.contains("test ★"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_catalog_discovers_embedded_speakers_and_rejects_damaged_metadata() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let root = tmp.path();
+    profile(root)?;
+    let custom = root.join("custom.gguf");
+    custom_model(&custom)?;
+    let add = || {
+        let mut cmd = configured(root);
+        cmd.args(["models", "add", "custom", "--model"])
+            .arg(&custom);
+        cmd
+    };
+    let config = root.join("config/kirika/config.toml");
+    let before = fs::read(&config)?;
+    let original = fs::read(&custom)?;
+    fs::write(&custom, &original[..original.len() - 1])?;
+    ensure!(!add().output().await?.status.success());
+    fs::write(&custom, original)?;
+    for args in [
+        ["--speaker", "unknown"],
+        ["--alias", "vivian=serena"],
+        ["--alias", "missing=speaker"],
+        ["--alias", "serena=../file"],
+    ] {
+        ensure!(!add().args(args).output().await?.status.success());
+        ensure!(fs::read(&config)? == before);
+    }
+    ensure!(
+        add()
+            .args(["--speaker", "Vivian", "--alias", "serena=reader"])
+            .output()
+            .await?
+            .status
+            .success()
+    );
+    let result = configured(root)
+        .args(["models", "inspect", "custom"])
+        .output()
+        .await?;
+    ensure!(result.status.success());
+    let item: Value = serde_json::from_slice(&result.stdout)?;
+    ensure!(item["voices"] == serde_json::json!(["Vivian", "reader"]));
+    let list = configured(root).args(["models", "list"]).output().await?;
+    let catalog: Value = serde_json::from_slice(&list.stdout)?;
+    assert_eq!(catalog[1], item);
+    assert_eq!(String::from_utf8(list.stdout)?, format!("{catalog}\n"));
+    let pretty = configured(root)
+        .args(["models", "list", "--json"])
+        .output()
+        .await?;
+    assert_eq!(String::from_utf8(pretty.stdout)?, format!("{catalog:#}\n"));
+    let plain = configured(root)
+        .args(["models", "list", "--plain"])
+        .output()
+        .await?;
+    let table = String::from_utf8(plain.stdout)?;
+    assert!(table.starts_with("MODEL") && table.contains("DEFAULT"));
+    assert_eq!(table.matches('✓').count(), 1);
+    assert!(table.contains("custom") && table.contains("Qwen3-TTS"));
+    assert!(table.ends_with("2 models · 3 voices\n"), "{table}");
+    let inspect = configured(root)
+        .args(["models", "inspect", "custom", "--plain"])
+        .output()
+        .await?;
+    assert!(String::from_utf8(inspect.stdout)?.contains("Vivian  reader"));
+    let details = configured(root)
+        .args(["voices", "inspect", "reader", "--json"])
+        .output()
+        .await?;
+    ensure!(details.status.success());
+    let info: Value = serde_json::from_slice(&details.stdout)?;
+    ensure!(info["speaker"] == "serena" && info["voice"] == "reader");
+    assert_eq!(String::from_utf8(details.stdout)?, format!("{info:#}\n"));
+    let compact = configured(root)
+        .args(["voices", "inspect", "reader"])
+        .output()
+        .await?;
+    assert_eq!(String::from_utf8(compact.stdout)?, format!("{info}\n"));
+    let text = configured(root)
+        .args(["voices", "inspect", "reader", "--plain"])
+        .output()
+        .await?;
+    assert!(String::from_utf8(text.stdout)?.contains("reader (custom / serena)"));
     Ok(())
 }

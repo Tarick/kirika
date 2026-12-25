@@ -1,6 +1,6 @@
 #[cfg(feature = "server")]
 use super::Inference;
-use super::Route;
+use super::{Output, Route};
 use clap::{Args, Subcommand};
 
 #[derive(Args)]
@@ -24,9 +24,8 @@ pub(crate) enum DoctorMode {
     Local {
         #[command(flatten)]
         checks: LocalChecks,
-        /// Emit structured check results.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        output: Output,
     },
 }
 
@@ -34,9 +33,8 @@ pub(crate) enum DoctorMode {
 pub(crate) struct Remote {
     #[command(flatten)]
     pub route: Route,
-    /// Emit structured check results.
-    #[arg(long)]
-    pub json: bool,
+    #[command(flatten)]
+    pub output: Output,
 }
 
 #[cfg(feature = "server")]

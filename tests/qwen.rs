@@ -123,6 +123,15 @@ fn full_cpu_training_updates_both_transformers_and_keeps_embedding_results() -> 
     // Kirika checks the saved attention projections in both stacks before publication.
     assert!(trained.join("checkpoint/model.safetensors").is_file());
     assert!(!trained.join("checkpoint/trained.safetensors").exists());
+    let deleted = command(root, "delete")
+        .args(["--trained-only", "--method", "full", "--yes"])
+        .output()?;
+    ensure!(
+        deleted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    assert!(!trained.exists() && voice.join("dataset/train.jsonl").is_file());
     assert_eq!(
         fs::read_to_string(embedding.join("manifest.json"))?,
         "saved"
@@ -163,6 +172,17 @@ fn trains_and_exports_a_packaged_speaker_without_overwriting_it() -> Result<()> 
     );
     assert!(trained.join("model-q8_0.gguf").is_file());
     assert!(!export.output()?.status.success());
+    let deleted = command(root, "delete")
+        .args(["--trained-only", "--yes"])
+        .output()?;
+    ensure!(
+        deleted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    assert!(!voice.join("trained").exists());
+    assert!(train.output()?.status.success());
+    assert!(trained.join("checkpoint/model.safetensors").is_file());
     assert!(!root.join("config/config.toml").exists());
     Ok(())
 }

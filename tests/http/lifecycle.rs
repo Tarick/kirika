@@ -17,18 +17,39 @@ fn local(root: &Path) -> Command {
     cmd
 }
 
-async fn init(root: &Path, seed: &str) -> Result<()> {
-    let args = [
-        "init",
-        "--voice",
-        "test",
-        "--backend",
-        "auto",
-        "--seed",
-        seed,
-    ];
-    let status = local(root).args(args).status().await?;
-    ensure!(status.success(), "initialization failed");
+async fn create_test_voice(root: &Path, seed: &str) -> Result<()> {
+    let status = local(root)
+        .args([
+            "voices",
+            "create",
+            "test",
+            "--designer",
+            "higgs",
+            "--seed",
+            seed,
+            "--backend",
+            "auto",
+        ])
+        .status()
+        .await?;
+    ensure!(status.success(), "voice generation failed");
+    Ok(())
+}
+
+async fn configure(root: &Path) -> Result<()> {
+    let status = local(root)
+        .args([
+            "setup",
+            "local",
+            "--configure-only",
+            "--voice",
+            "test",
+            "--backend",
+            "auto",
+        ])
+        .status()
+        .await?;
+    ensure!(status.success(), "voice configuration failed");
     Ok(())
 }
 
@@ -75,7 +96,8 @@ fn cache(root: &Path) -> Result<BTreeMap<PathBuf, CachedClip>> {
 }
 
 async fn exercise_voice(root: &Path) -> Result<PathBuf> {
-    init(root, "42").await?;
+    create_test_voice(root, "42").await?;
+    configure(root).await?;
     let voice = root.join("data/kirika/voices/test");
     let wav = voice.join("reference.wav");
     let script = voice.join("reference.txt");
@@ -83,12 +105,17 @@ async fn exercise_voice(root: &Path) -> Result<PathBuf> {
     let transcript = fs::read(&script)?;
     let original_cache = cache(root)?;
     ensure!(original_cache.len() == 7);
-    init(root, "77").await?;
+    configure(root).await?;
     ensure!(fs::read(&wav)? == original && cache(root)? == original_cache);
-    eprintln!("Reinitialization kept the voice and all seven cached prompts");
+    eprintln!("Reconfiguration kept the voice and all seven cached prompts");
 
     fs::rename(&wav, root.join("backup.wav"))?;
-    refuses(root, &["init"], "incomplete voice").await?;
+    refuses(
+        root,
+        &["setup", "local", "--configure-only"],
+        "incomplete voice",
+    )
+    .await?;
     refuses(root, &["serve", "--port", "0"], "reference.wav").await?;
     refuses(
         root,
@@ -98,13 +125,14 @@ async fn exercise_voice(root: &Path) -> Result<PathBuf> {
     .await?;
     ensure!(!wav.exists() && fs::read(&script)? == transcript);
     fs::rename(root.join("backup.wav"), &wav)?;
-    init(root, "77").await?;
+    configure(root).await?;
     ensure!(fs::read(&wav)? == original && cache(root)? == original_cache);
     eprintln!("Missing WAV rejected, restored voice reused");
 
     // Generate a different synthetic recording at exactly the same location.
     fs::rename(&voice, voice.with_file_name("alternate"))?;
-    init(root, "77").await?;
+    create_test_voice(root, "77").await?;
+    configure(root).await?;
     ensure!(fs::read(&wav)? != original && fs::read(&script)? == transcript);
     let both = cache(root)?;
     ensure!(both.len() == 2 * original_cache.len());
@@ -365,8 +393,8 @@ async fn voice_cache_and_cli_recovery() -> Result<()> {
     fs::DirBuilder::new()
         .mode(0o700)
         .create(root.join("runtime"))?;
-    // Only borrow model and worker settings. init --voice test redirects the
-    // voice into the empty test data home and creates an independent token.
+    // Only borrow model and worker settings. Create and select a fresh test
+    // voice in the isolated data home before opening any reference.
     fs::copy(host.join("config.toml"), root.join("kirika/config.toml"))?;
     timeout(Duration::from_secs(360), lifecycle(root)).await?
 }

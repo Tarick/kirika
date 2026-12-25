@@ -4,7 +4,8 @@ use crate::{
     delivery::Delivery,
     live::Live,
     protocol::Playback,
-    speech::{Priority, Speech},
+    registry::{Registry, Resolved},
+    speech::Priority,
     stream::AudioStream,
     voices::VoiceList,
 };
@@ -54,7 +55,7 @@ impl Failure {
             }
             Self::UnsupportedLanguage => "This model does not support the requested language.",
             Self::UnsupportedControl => {
-                "This model does not support emotion, style, pitch, speed or sound effects in Kirika."
+                "This voice or model cannot apply the requested delivery. Qwen Base needs a matching emotional reference."
             }
             Self::UnknownVoice => "Choose a voice from the list of available voices.",
             Self::InvalidText => "Send non-empty plain text without model control tags.",
@@ -199,7 +200,7 @@ struct Work {
     accepted: Instant,
     expires: Option<Instant>,
     urgent: bool,
-    input: Result<Speech, Failure>,
+    input: Result<Resolved, Failure>,
     playback: Playback,
     stream: Option<AudioStream>,
 }
@@ -209,7 +210,7 @@ pub struct Queue {
     sender: mpsc::Sender<()>,
     pub delivery: Arc<Delivery>,
     book: Arc<Mutex<Book>>,
-    pub catalog: Arc<VoiceList>,
+    pub catalog: Arc<Registry>,
 }
 
 impl Queue {
@@ -239,19 +240,20 @@ impl Queue {
             Pipeline::Live(live) => live.status(),
         };
         let catalog = match pipeline {
-            Pipeline::Simulated { .. } => VoiceList {
-                family: crate::Family::Higgs,
+            Pipeline::Simulated { .. } => Arc::new(Registry::simulated(VoiceList {
+                adapter: crate::voices::Adapter::Higgs,
+                variants: Default::default(),
                 default_voice: "test".into(),
                 languages: Default::default(),
                 language_voices: Default::default(),
                 unavailable: Default::default(),
                 voices: vec!["kirika".into(), "test".into()],
-            },
-            Pipeline::Live(live) => live.voices.list(),
+            })),
+            Pipeline::Live(live) => live.voices.clone(),
         };
         let queue = Self {
             sender,
-            catalog: Arc::new(catalog),
+            catalog,
             delivery: delivery.clone(),
             book: Arc::new(Mutex::new(Book {
                 status,
@@ -382,7 +384,7 @@ impl Queue {
 
     pub fn submit(
         &self,
-        input: Result<Speech, Failure>,
+        input: Result<Resolved, Failure>,
         retry: Option<RetryKey>,
         playback: Playback,
         confirm: bool,
@@ -406,7 +408,7 @@ impl Queue {
                 audio: None,
             });
         }
-        let speech = input.as_ref().ok();
+        let speech = input.as_ref().ok().map(|r| &r.speech);
         let priority = speech.and_then(|s| s.priority).unwrap_or(Priority::Normal);
         let urgent = priority == Priority::Urgent;
         if playback != Playback::File {
@@ -428,7 +430,7 @@ impl Queue {
                     w.playback == playback
                         && w.input
                             .as_ref()
-                            .is_ok_and(|s| s.group.as_deref() == Some(group))
+                            .is_ok_and(|s| s.speech.group.as_deref() == Some(group))
                 })
                 .map(|w| w.id.clone());
             if let Some(id) = previous {
@@ -669,7 +671,7 @@ impl Consumer {
                     .input
                     .as_ref()
                     .ok()
-                    .and_then(|s| s.volume)
+                    .and_then(|s| s.speech.volume)
                     .or_else(|| self.book.lock().unwrap().delivery.volume),
             };
             if progress.stream.as_ref().is_some_and(AudioStream::closed) {
@@ -920,10 +922,10 @@ impl Simulation {
         self.simulate_failure != Some(Stage::Playback)
     }
 
-    async fn process(&self, input: Result<Speech, Failure>, mut progress: Progress<'_>) {
+    async fn process(&self, input: Result<Resolved, Failure>, mut progress: Progress<'_>) {
         let started = Instant::now();
         let result = match input {
-            Ok(speech) => self.synthesize(speech.prompt(&speech.text, true)).await,
+            Ok(Resolved { speech, .. }) => self.synthesize(speech.prompt(&speech.text, true)).await,
             Err(problem) => Err(problem), // Pre-recorded alerts bypass inference.
         };
         let playback = Instant::now();

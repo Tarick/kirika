@@ -46,6 +46,17 @@ fn rewrite(m: &mut Manifest, changes: &BTreeMap<PathBuf, PathBuf>) -> Result<()>
                     changed = true;
                 }
             }
+            if let Some(models) = doc.get_mut("models").and_then(toml::Value::as_array_mut) {
+                for entry in models {
+                    if let Some(path) = entry.get_mut("path")
+                        && let Some(dest) =
+                            path.as_str().and_then(|old| changes.get(Path::new(old)))
+                    {
+                        *path = dest.to_str().context("invalid model path")?.into();
+                        changed = true;
+                    }
+                }
+            }
             toml::to_string_pretty(&doc)?
         } else {
             let mut doc: serde_json::Value = serde_json::from_str(&text)?;
@@ -371,7 +382,12 @@ mod tests {
         fs::write(&second, b"kokoro weights")?;
         m.record(&second, Kind::Model)?;
         let config = p.config.join("config.toml");
-        fs::write(&config, format!("model = {model:?}\n"))?;
+        fs::write(
+            &config,
+            format!(
+                "model = {model:?}\n[[models]]\nid='compact'\nfamily='kokoro'\npath={second:?}\n"
+            ),
+        )?;
         m.record(&config, Kind::Personal)?;
         m.save()?;
         Ok(p)
@@ -426,7 +442,13 @@ mod tests {
         assert_eq!(m.model, Some(dest.join(HIGGS_FILE)));
         assert_eq!(fs::read(dest.join(HIGGS_FILE))?, b"test weights");
         assert_eq!(fs::read(dest.join("other.gguf"))?, b"unrelated");
-        assert!(fs::read_to_string(p.config.join("config.toml"))?.contains("shared/"));
+        let config: toml::Value =
+            toml::from_str(&fs::read_to_string(p.config.join("config.toml"))?)?;
+        assert_eq!(config["model"].as_str(), dest.join(HIGGS_FILE).to_str());
+        assert_eq!(
+            config["models"][0]["path"].as_str(),
+            dest.join(KOKORO_FILE).to_str()
+        );
         Ok(())
     }
 }

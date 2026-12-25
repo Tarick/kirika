@@ -1,9 +1,15 @@
 //! User-scoped installation. All privileged system packages stay outside Kirika.
 pub(crate) mod completions;
 #[cfg(feature = "server")]
+mod configure;
+#[cfg(feature = "server")]
+pub(crate) use configure::{default_voice, write_config};
+#[cfg(feature = "server")]
 pub(crate) mod demand;
 #[cfg(feature = "server")]
 mod desktop;
+#[cfg(feature = "server")]
+pub(crate) use desktop::{Download, download_model, ensure_worker_family};
 mod integrations;
 mod manifest;
 mod migrate;
@@ -11,6 +17,10 @@ mod migrate;
 mod selection;
 #[cfg(feature = "server")]
 pub(crate) use selection::Choice;
+#[cfg(feature = "server")]
+mod voice;
+#[cfg(feature = "server")]
+pub(crate) use voice::delete_voice;
 
 use crate::{
     cli::setup::{Common, Options, Role},
@@ -89,6 +99,10 @@ fn confirm(question: &str) -> Result<bool> {
 }
 
 pub fn choose_home(o: &Options, home: &mut Option<PathBuf>) -> Result<()> {
+    #[cfg(feature = "server")]
+    if o.manual.configure_only {
+        return Ok(());
+    }
     if o.common.yes || o.move_models.is_some() || o.move_home.is_some() {
         return Ok(());
     }
@@ -215,7 +229,7 @@ fn variable(key: &str) -> Option<PathBuf> {
     env::var_os(key).map(PathBuf::from)
 }
 
-pub fn show(json: bool) -> Result<()> {
+pub fn show(format: crate::cli::Format) -> Result<()> {
     let p = Paths::current()?;
     let saved = if absent(&p.manifest())? {
         None
@@ -254,13 +268,7 @@ pub fn show(json: bool) -> Result<()> {
     if let Some(file) = variable("KIRIKA_MODEL").or(model) {
         info["model"] = serde_json::json!(file)
     }
-    if json {
-        println!("{}", serde_json::to_string_pretty(&info)?);
-    } else {
-        for (name, value) in info.as_object().unwrap() {
-            println!("{name:14} {}", value.as_str().unwrap_or_default());
-        }
-    }
+    format.print(&info);
     Ok(())
 }
 
@@ -320,6 +328,10 @@ fn preflight(p: &Paths) -> Result<()> {
 }
 
 pub async fn run(mut options: Options) -> Result<()> {
+    #[cfg(feature = "server")]
+    if options.manual.configure_only {
+        return configure::manual(&options).await;
+    }
     let p = Paths::current()?;
     preflight(&p)?;
     if options.move_home.is_some() || options.move_models.is_some() {
@@ -525,13 +537,9 @@ async fn provision(
         };
         let cfg = desktop::prepare(&mut m, plan).await?;
         drop(_guard);
-        desktop::initialize(&m, &cfg)?;
-        let _guard = Manifest::lock(p)?;
-        let mut m = Manifest::load(p)?;
-        m.model = Some(cfg.model);
-        m.model_family = Some(cfg.model_family);
-        m.save()?;
-        Ok(())
+        // Voice, token and cache writes acquire the manifest lock themselves.
+        let (dir, _worker) = crate::worker_lock()?;
+        configure::local(&dir, &cfg, m.headless).await
     }
     #[cfg(not(feature = "server"))]
     bail!("desktop installation requires the full binary")

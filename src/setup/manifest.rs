@@ -87,7 +87,7 @@ pub fn hash(path: &Path) -> Result<String> {
     digest(f)
 }
 
-fn directory(path: &Path) -> io::Result<File> {
+pub(super) fn directory(path: &Path) -> io::Result<File> {
     Ok(File::from(openat2(
         CWD,
         path,
@@ -197,7 +197,7 @@ pub fn unit() -> Result<PathBuf> {
 fn voice_file(relative: &Path) -> bool {
     if matches!(
         relative.file_name().and_then(|n| n.to_str()),
-        Some("reference.wav" | "reference.txt" | "metadata.json")
+        Some("reference.wav" | "reference.txt" | "metadata.json" | "voice.toml")
     ) {
         return true;
     }
@@ -208,7 +208,11 @@ fn voice_file(relative: &Path) -> bool {
     if crate::speech::voice_name(name).is_err() {
         return false;
     }
-    let file = parts.as_path().to_str().unwrap_or_default();
+    dataset_or_training_file(parts.as_path())
+}
+
+pub(super) fn dataset_or_training_file(path: &Path) -> bool {
+    let file = path.to_str().unwrap_or_default();
     if let Some(clip) = file.strip_prefix("dataset/") {
         return clip == "train.jsonl" || crate::model::dataset_clip(clip);
     }
@@ -358,6 +362,11 @@ impl Manifest {
                         == self
                             .models_dir
                             .join(format!(".kirika-{}-qwen.part", self.installation_id))
+                    || ["custom-small", "custom-large"].iter().any(|tag| {
+                        path == self
+                            .models_dir
+                            .join(format!(".kirika-{}-{tag}.part", self.installation_id))
+                    })
                     || self.worker_archive_key(path).is_some()
                     || path
                         == p.cache
@@ -376,9 +385,16 @@ impl Manifest {
             Kind::Service => !self.portable && path == unit()?,
             Kind::Worker => path.starts_with(p.data.join("engines")),
             Kind::Import => path.starts_with(p.data.join("import")),
-            Kind::Model => [HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE, QWEN_FILE]
-                .iter()
-                .any(|file| path == self.models_dir.join(file)),
+            Kind::Model => [
+                HIGGS_FILE,
+                KOKORO_FILE,
+                MULTILINGUAL_FILE,
+                QWEN_FILE,
+                crate::model::CUSTOM_SMALL,
+                crate::model::CUSTOM_LARGE,
+            ]
+            .iter()
+            .any(|file| path == self.models_dir.join(file)),
             Kind::Cache => {
                 path.starts_with(p.cache.join("errors"))
                     && path.extension().is_some_and(|v| v == "wav")
@@ -396,7 +412,7 @@ impl Manifest {
         })
     }
 
-    fn stage(&mut self) -> Result<tempfile::NamedTempFile> {
+    pub(super) fn stage(&mut self) -> Result<tempfile::NamedTempFile> {
         self.checksum.clear();
         self.checksum = digest(&serde_json::to_vec(&self)?[..])?;
         let contents = serde_json::to_vec_pretty(&self)?;
@@ -562,7 +578,7 @@ impl Manifest {
     }
 }
 
-fn tracked_installation() -> Result<Option<(File, Manifest)>> {
+pub(super) fn tracked_installation() -> Result<Option<(File, Manifest)>> {
     // A standalone client only needs a config directory.
     let Ok(state) = paths::xdg("XDG_STATE_HOME", ".local/state") else {
         return Ok(None);

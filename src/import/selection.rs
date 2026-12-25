@@ -76,7 +76,7 @@ pub struct Info {
     source: String,
     start_seconds: f64,
     seconds: f64,
-    language: String,
+    pub language: String,
     pub emotion: String,
     emotion_score: f64,
     unknown_score: f64,

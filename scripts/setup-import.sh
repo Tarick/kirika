@@ -22,8 +22,8 @@ download() {
     verify "$3" "$2" || { echo "Checksum mismatch. Move aside $PWD/$2 and retry." >&2; exit 1; }
 }
 
-# Only import-voice loads this private CPU runtime. Keep it out of the
-# server's library search path and leave existing model files in place.
+# Keep the importer's private CPU runtime out of the server's library search
+# path and leave existing model files in place.
 version=1.32.0
 case "$(uname -m)" in
     x86_64) arch=x64; digest=bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503 ;;

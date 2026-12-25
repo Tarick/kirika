@@ -53,7 +53,7 @@ impl Backend {
         .or(cfg.engine.as_deref())
         .with_context(|| {
             format!(
-                "no {} worker configured, run setup or init --engine",
+                "no {} worker configured, run kirika setup or supply --engine during configuration",
                 self.name()
             )
         })

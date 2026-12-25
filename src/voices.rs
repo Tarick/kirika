@@ -1,5 +1,8 @@
 //! Only the desktop reads reference files. A running service keeps the same
 //! set of presets through worker restarts.
+mod manifest;
+pub use manifest::{Manifest, Origin};
+mod synthesis;
 use crate::{
     Config, Family, audio, language,
     queue::Failure,
@@ -9,10 +12,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
+pub(crate) use synthesis::{Adapter, Plan};
 
 pub const EMOTIONS: &[&str] = &["happy", "angry", "sad", "surprised", "fearful", "disgusted"];
 
@@ -38,6 +42,7 @@ pub struct Reference {
 
 impl Reference {
     pub fn load(dir: &Path) -> Result<Self> {
+        Manifest::read(dir)?;
         let voice_ref = dir.join("reference.wav");
         let transcript = dir.join("reference.txt");
         for path in [&voice_ref, &transcript] {
@@ -121,7 +126,7 @@ pub fn kokoro_language(voice: &str) -> Result<&'static str> {
 pub struct Library {
     language_voices: BTreeMap<String, String>,
     japanese_error: Option<Failure>,
-    family: Family,
+    adapter: Adapter,
     pub default_voice: String,
     pub presets: BTreeMap<String, Reference>,
 }
@@ -130,21 +135,39 @@ pub struct Library {
 #[derive(Serialize)]
 pub struct VoiceList {
     #[serde(skip)]
-    pub family: Family,
+    pub adapter: Adapter,
+    #[serde(skip)]
+    pub variants: BTreeSet<String>,
     pub default_voice: String,
     pub voices: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub languages: BTreeMap<&'static str, &'static str>,
+    pub languages: BTreeMap<String, &'static str>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub language_voices: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub unavailable: BTreeMap<&'static str, Failure>,
+    pub unavailable: BTreeMap<String, Failure>,
 }
 
 impl VoiceList {
+    pub fn empty() -> Self {
+        Self {
+            adapter: Adapter::Higgs,
+            variants: BTreeSet::new(),
+            default_voice: String::new(),
+            voices: vec![],
+            languages: BTreeMap::new(),
+            language_voices: BTreeMap::new(),
+            unavailable: BTreeMap::new(),
+        }
+    }
+    pub fn has_variants(&self, name: &str) -> bool {
+        let prefix = format!("{name}:");
+        self.variants.iter().any(|v| v.starts_with(&prefix))
+    }
+
     // Resolve once per request, before splitting it into synthesis chunks.
     pub fn resolve(&self, speech: &mut Speech) -> Result<(), Failure> {
-        if self.family == Family::Kokoro && speech.voice.is_none() {
+        if self.adapter == Adapter::Kokoro && speech.voice.is_none() {
             let fallback = self.languages[self.default_voice.as_str()];
             let code = match speech.language.as_deref() {
                 Some(tag) if tag.eq_ignore_ascii_case("en") && fallback.starts_with("en-") => {
@@ -180,7 +203,7 @@ impl VoiceList {
         {
             return Err(*reason);
         }
-        if self.family == Family::Qwen
+        if matches!(self.adapter, Adapter::QwenBase | Adapter::Packaged { .. })
             && speech
                 .language
                 .as_deref()
@@ -188,16 +211,7 @@ impl VoiceList {
         {
             return Err(Failure::UnsupportedLanguage);
         }
-        if self.family != Family::Higgs
-            && (speech.emotion.is_some()
-                || speech.sfx.is_some()
-                || speech.style.is_some()
-                || speech.pitch.is_some()
-                || speech.speed.is_some())
-        {
-            return Err(Failure::UnsupportedControl);
-        }
-        Ok(())
+        self.validate_controls(speech)
     }
 }
 
@@ -216,7 +230,9 @@ impl Library {
     pub fn configured(cfg: &Config, discover: bool) -> Result<Self> {
         match cfg.model_family {
             Family::Qwen if let Some(speaker) = &cfg.qwen_speaker => Ok(Self {
-                family: Family::Qwen,
+                adapter: Adapter::Packaged {
+                    instructions: cfg.speaker_instructions,
+                },
                 default_voice: speaker.clone(),
                 japanese_error: None,
                 language_voices: BTreeMap::new(),
@@ -224,6 +240,9 @@ impl Library {
             }),
             Family::Higgs | Family::Qwen if discover => {
                 let root = xdg("XDG_DATA_HOME", ".local/share")?.join("voices");
+                if cfg.missing_legacy_reference()? {
+                    return Self::references(cfg.model_family)?.discover(&root);
+                }
                 Self::load(&cfg.voice_dir, &root, cfg.model_family)
             }
             Family::Higgs | Family::Qwen => Self::single(&cfg.voice_dir, cfg.model_family),
@@ -238,7 +257,7 @@ impl Library {
                 Ok(Self {
                     language_voices,
                     japanese_error,
-                    family: Family::Kokoro,
+                    adapter: Adapter::Kokoro,
                     default_voice: cfg.kokoro_voice.clone(),
                     presets: BTreeMap::new(),
                 })
@@ -246,31 +265,45 @@ impl Library {
         }
     }
 
-    fn single(dir: &Path, family: Family) -> Result<Self> {
+    fn references(family: Family) -> Result<Self> {
+        Ok(Self {
+            adapter: match family {
+                Family::Higgs => Adapter::Higgs,
+                Family::Qwen => Adapter::QwenBase,
+                Family::Kokoro => anyhow::bail!("Kokoro has no reference voices"),
+            },
+            language_voices: BTreeMap::new(),
+            japanese_error: None,
+            presets: BTreeMap::new(),
+            default_voice: String::new(),
+        })
+    }
+
+    pub(crate) fn single(dir: &Path, family: Family) -> Result<Self> {
         // Older configurations can point to an arbitrary directory.
-        let default_voice = dir
+        let mut library = Self::references(family)?;
+        library.default_voice = dir
             .file_name()
             .and_then(|n| n.to_str())
             .and_then(|n| voice_name(n).ok())
             .unwrap_or_else(|| "default".into());
         let reference = Reference::load(dir).context("load default voice")?;
-        Ok(Self {
-            family,
-            language_voices: BTreeMap::new(),
-            japanese_error: None,
-            presets: BTreeMap::from([(default_voice.clone(), reference)]),
-            default_voice,
-        })
+        library
+            .presets
+            .insert(library.default_voice.clone(), reference);
+        Ok(library)
     }
 
     fn load(default: &Path, root: &Path, family: Family) -> Result<Self> {
         let mut library = Self::single(default, family)?;
-        if family == Family::Higgs {
-            Self::add_variants(&mut library.presets, &library.default_voice, default);
-        }
+        Self::add_variants(&mut library.presets, &library.default_voice, default);
+        library.discover(root)
+    }
+
+    fn discover(mut self, root: &Path) -> Result<Self> {
         let entries = match fs::read_dir(root) {
             Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(library),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(self),
             Err(err) => return Err(err).context("read voices directory"),
         };
         for entry in entries {
@@ -281,20 +314,18 @@ impl Library {
             let Some(name) = entry.file_name().to_str().and_then(|n| voice_name(n).ok()) else {
                 continue;
             };
-            if name == library.default_voice {
+            if name == self.default_voice {
                 continue;
             }
             match Reference::load(&entry.path()) {
                 Ok(reference) => {
-                    if family == Family::Higgs {
-                        Self::add_variants(&mut library.presets, &name, &entry.path());
-                    }
-                    library.presets.insert(name, reference);
+                    Self::add_variants(&mut self.presets, &name, &entry.path());
+                    self.presets.insert(name, reference);
                 }
                 Err(err) => eprintln!("Skipping invalid voice {name}: {err}"),
             }
         }
-        Ok(library)
+        Ok(self)
     }
 
     fn add_variants(presets: &mut BTreeMap<String, Reference>, name: &str, dir: &Path) {
@@ -317,48 +348,41 @@ impl Library {
         }
     }
 
-    pub fn preset<'a>(&'a self, speech: &'a Speech) -> Option<&'a str> {
-        if self.family == Family::Qwen && self.presets.is_empty() {
-            // CustomVoice always uses the configured native speaker, including
-            // when the caller explicitly names the public voice.
-            return None;
-        }
-        let requested = speech.voice.as_deref();
-        if let Some(label) = speech.reference_emotion() {
-            let key = format!("{}:{label}", requested.unwrap_or(&self.default_voice));
-            if let Some((preset, _)) = self.presets.get_key_value(&key) {
-                return Some(preset);
-            }
-        }
-        requested
-    }
-
     pub fn list(&self) -> VoiceList {
-        if self.family == Family::Kokoro {
+        if self.adapter == Adapter::Kokoro {
             let languages: BTreeMap<_, _> = KOKORO
                 .iter()
-                .flat_map(|&(lang, _, ids)| ids.split_whitespace().map(move |id| (id, lang)))
+                .flat_map(|&(lang, _, ids)| {
+                    ids.split_whitespace().map(move |id| (id.to_owned(), lang))
+                })
                 .collect();
             return VoiceList {
-                family: self.family,
+                adapter: self.adapter,
+                variants: BTreeSet::new(),
                 default_voice: self.default_voice.clone(),
                 language_voices: self.language_voices.clone(),
                 unavailable: languages
                     .iter()
                     .filter(|(_, lang)| **lang == "ja")
-                    .filter_map(|(&id, _)| self.japanese_error.map(|reason| (id, reason)))
+                    .filter_map(|(id, _)| self.japanese_error.map(|reason| (id.clone(), reason)))
                     .collect(),
-                voices: languages.keys().map(|v| v.to_string()).collect(),
+                voices: languages.keys().cloned().collect(),
                 languages,
             };
         }
         VoiceList {
-            family: self.family,
+            adapter: self.adapter,
+            variants: self
+                .presets
+                .keys()
+                .filter(|k| k.contains(':'))
+                .cloned()
+                .collect(),
             languages: BTreeMap::new(),
             language_voices: BTreeMap::new(),
             unavailable: BTreeMap::new(),
             default_voice: self.default_voice.clone(),
-            voices: if self.presets.is_empty() {
+            voices: if matches!(self.adapter, Adapter::Packaged { .. }) {
                 vec![self.default_voice.clone()]
             } else {
                 self.presets
@@ -535,6 +559,49 @@ mod tests {
         assert_eq!(
             json!(library.list()),
             json!({"voices":["default"],"default_voice":"default"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qwen_selects_only_available_variants_and_keeps_input_plain() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let dir = add(root, "reader")?;
+        let variants = dir.join("emotions");
+        fs::create_dir(&variants)?;
+        for label in EMOTIONS {
+            add(&variants, label)?;
+        }
+        add(root, "other")?;
+        let library = Library::load(&dir, root, Family::Qwen)?;
+        let catalog = library.list();
+        assert_eq!(
+            serde_json::to_value(&catalog)?,
+            json!({"default_voice":"reader","voices":["other","reader"]})
+        );
+        for label in EMOTIONS {
+            let (emotion, _) = crate::preparation::script(label, "ja")?;
+            let mut request: Speech =
+                serde_json::from_value(json!({"text":"test", "emotion":emotion}))?;
+            catalog.resolve(&mut request).unwrap();
+            for first in [true, false] {
+                let plan = library.plan(&request, "test", first);
+                assert_eq!(plan.text, "test");
+                assert_eq!(plan.voice.unwrap(), format!("reader:{label}"));
+                assert!(plan.instruction.is_none());
+            }
+            request.voice = Some("other".into());
+            assert_eq!(
+                catalog.resolve(&mut request),
+                Err(Failure::UnsupportedControl)
+            );
+        }
+        let mut mixed: Speech =
+            serde_json::from_value(json!({"text":"test","emotion":"anger","speed":"fast"}))?;
+        assert_eq!(
+            catalog.resolve(&mut mixed),
+            Err(Failure::UnsupportedControl)
         );
         Ok(())
     }

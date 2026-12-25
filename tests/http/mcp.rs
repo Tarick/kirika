@@ -117,7 +117,7 @@ async fn remote_cli_and_adapter_share_the_desktop_queue() -> Result<()> {
         )
         .await?;
 
-        // The laptop has just the client executable and a private token, no init or GPU.
+        // The laptop has just the client executable and a private token, no local setup or GPU.
         let config = laptop.path().join("unused-config");
         let token = laptop.path().join("desktop.token");
         let remote = format!("{address}:{port}");
@@ -173,6 +173,14 @@ async fn remote_cli_and_adapter_share_the_desktop_queue() -> Result<()> {
         assert!(pretty.status.success());
         assert_eq!(serde_json::from_slice::<Value>(&pretty.stdout)?, voices);
         assert!(std::str::from_utf8(&pretty.stdout)?.lines().count() > 1);
+        let plain = kirika(&config)
+            .env("KIRIKA_SERVER", &remote)
+            .env("KIRIKA_TOKEN_FILE", &token)
+            .args(["voices", "list", "--plain"])
+            .output()
+            .await?;
+        assert!(plain.status.success());
+        assert!(String::from_utf8(plain.stdout)?.contains("kirika  test ★"));
 
         let ready = kirika(&config)
             .args([
@@ -566,6 +574,33 @@ async fn exercise_controls() -> Result<()> {
     let mut adapter = Adapter::connect(root, &port, "2025-11-25").await?;
     let doctor = cli(root, &port, &["doctor", "remote", "--json"]).await?;
     assert_eq!(doctor["ok"], true);
+    for flag in ["--plain", "--json"] {
+        let missing = kirika(root)
+            .args(["status", "missing", "--port", &port, flag])
+            .output()
+            .await?;
+        assert!(!missing.status.success());
+        let body = String::from_utf8(missing.stdout)?;
+        if flag == "--json" {
+            assert_eq!(body, format!("{:#}\n", json!({"error":"unknown_job"})));
+        } else {
+            assert_eq!(body, "Error  unknown_job\n");
+        }
+    }
+    for (args, expected) in [
+        (&["doctor", "remote"][..], "[ok]"),
+        (&["queue"][..], "Queue is empty."),
+        (&["status"][..], "simulated"),
+    ] {
+        let plain = kirika(root)
+            .args(args)
+            .args(["--port", &port, "--plain"])
+            .output()
+            .await?;
+        assert!(plain.status.success());
+        let text = String::from_utf8(plain.stdout)?;
+        assert!(text.contains(expected) && !text.contains('{'), "{text}");
+    }
     let wait = cli(
         root,
         &port,
@@ -617,6 +652,14 @@ async fn exercise_controls() -> Result<()> {
     assert!(!view.to_string().contains("Private"));
     assert_eq!(view["active"]["id"], first["id"]);
     assert_eq!(view["pending"][0]["id"], pending["id"]);
+    let plain = kirika(root)
+        .args(["queue", "--port", &port, "--plain"])
+        .output()
+        .await?;
+    let table = String::from_utf8(plain.stdout)?;
+    assert!(table.contains("PRIORITY") && !table.contains("Private"));
+    assert!(table.contains(first["id"].as_str().unwrap()));
+    assert!(table.contains(pending["id"].as_str().unwrap()));
     let cancelled = adapter
         .call("cancel_speech", json!({"id":pending["id"]}), false)
         .await?;

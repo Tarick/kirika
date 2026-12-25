@@ -8,7 +8,7 @@ If you already have a compatible [audio.cpp worker](https://github.com/0xShug0/a
 
 ```sh
 cargo build --release --locked
-./target/release/kirika init --voice test --backend auto \
+./target/release/kirika setup local --configure-only --backend auto \
   --model .local/models/higgs-audio-v3-tts-4b-q8_0.gguf \
   --cuda-engine .local/cuda/audiocpp_server
 ```
@@ -49,7 +49,7 @@ file=higgs-audio-v3-tts-4b-q8_0.gguf
 revision=3992b70f14da9eea86d85097c0105619177096c2
 curl -fL --retry 3 -C - -o ".local/models/$file" "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/$revision/Higgs-Audio-v3-TTS-4B-GGUF/$file"
 echo "cfa5cc01adcd199dfcf1baf0f610aa474cda83418fd1802aa6defa82d956a0e4  .local/models/$file" | sha256sum --check
-./target/release/kirika init --voice test --backend auto --model ".local/models/$file" \
+./target/release/kirika setup local --configure-only --backend auto --model ".local/models/$file" \
   --cuda-engine .local/cuda/audiocpp_server \
   --vulkan-engine .local/portable/audiocpp_server
 ```
@@ -58,4 +58,4 @@ The CUDA 12.8 worker needs [NVIDIA NCCL](https://docs.nvidia.com/deeplearning/nc
 
 </details>
 
-After `init` finishes, run `./target/release/kirika serve` to [start the foreground service](notifications.md#run-the-http-service). Initialization saves absolute paths. If you move the checkout, rerun `init` with updated paths.
+On a fresh setup, Higgs generates the `test` reference automatically. Run `./target/release/kirika serve` to [start the foreground service](notifications.md#run-the-http-service). Setup saves absolute paths. If you move the checkout, rerun `setup local --configure-only` with updated paths. On a machine without desktop audio, use `setup headless --configure-only` and `serve --headless`.

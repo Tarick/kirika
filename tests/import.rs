@@ -1,5 +1,8 @@
 #![cfg(feature = "server")]
 
+#[path = "fixtures/mock_worker.rs"]
+mod worker;
+
 use anyhow::Result;
 use serde_json::Value;
 use std::{
@@ -16,7 +19,7 @@ fn import(root: &Path, name: &str) -> Command {
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_DATA_HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
-        .args(["import-voice", "--name", name, "--source"])
+        .args(["voices", "import", name, "--source"])
         .arg(root.join("media"));
     command
 }
@@ -122,6 +125,7 @@ fn import_real_media() -> Result<()> {
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("No usable speech"));
     assert_eq!(fs::read_dir(&library)?.count(), 0);
+    check_import_synthesis(root, &native)?;
     for file in ["nested/spaces here.flac", "container.mp4", "audio.mp3"] {
         assert!(
             Command::new("ffmpeg")
@@ -157,7 +161,7 @@ fn import_real_media() -> Result<()> {
     assert!(metadata["selected"][metadata["base"].as_str().unwrap()]["score"].is_number());
     let inspection = Command::new(env!("CARGO_BIN_EXE_kirika"))
         .env("XDG_DATA_HOME", root)
-        .args(["inspect-voice", "demo", "--json"])
+        .args(["voices", "inspect", "demo", "--json"])
         .output()?;
     assert!(
         inspection.status.success(),
@@ -171,7 +175,27 @@ fn import_real_media() -> Result<()> {
         text.trim()
     );
     assert_eq!(inspection["metadata"], metadata);
-    for file in ["", "reference.wav", "reference.txt", "metadata.json"] {
+    assert_eq!(
+        inspection["references"]["base"]["reference"]["provenance"]["origin"]["kind"],
+        "recording"
+    );
+    assert_eq!(inspection["status"], "partial");
+    let strict = import(root, "strict")
+        .env("PATH", &bin)
+        .arg("--tools-dir")
+        .arg(&native)
+        .args(["--emotions", "all"])
+        .output()?;
+    assert!(!strict.status.success());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains("missing expressions"));
+    assert!(!library.join("strict").exists());
+    for file in [
+        "",
+        "reference.wav",
+        "reference.txt",
+        "metadata.json",
+        "voice.toml",
+    ] {
         assert_eq!(
             fs::metadata(voice.join(file))?.permissions().mode() & 0o077,
             0
@@ -245,5 +269,59 @@ fn import_real_media() -> Result<()> {
         second["selected"][second["base"].as_str().unwrap()]["language"],
         "en"
     );
+    Ok(())
+}
+
+fn check_import_synthesis(root: &Path, tools: &Path) -> Result<()> {
+    let engine = root.join("audiocpp_server");
+    fs::write(&engine, worker::LAUNCHER)?;
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700))?;
+    let model = root.join("model.gguf");
+    fs::write(&model, b"mock model")?;
+    let config = root.join("config/kirika/config.toml");
+    let saved = format!(
+        "engine = {engine:?}\nmodel = {model:?}\nvoice_dir = {:?}\n",
+        root.join("kirika/voices/test")
+    );
+    let run = |name: &str, args: &[&str], worker: &Path| {
+        import(root, name)
+            .env("XDG_RUNTIME_DIR", root)
+            .env("MOCK_WORKER_EXE", worker)
+            .env("MOCK_WORKER_LOG", root.join("requests.jsonl"))
+            .env("MOCK_REFERENCE", "1")
+            .args(["--emotions", "all", "--fill-missing", "--tools-dir"])
+            .arg(tools)
+            .args(args)
+            .output()
+    };
+    let gpu = format!("{saved}backend = \"vulkan\"\ndevice = \"Mock GPU\"\n");
+    fs::write(&config, &gpu)?;
+    // Discovery succeeds, but the worker exits while loading the model.
+    for (args, hint) in [(&[][..], true), (&["--backend", "cpu"][..], false)] {
+        let result = run("retry", args, Path::new("/bin/false"))?;
+        let error = String::from_utf8(result.stderr)?;
+        assert!(!result.status.success());
+        assert!(error.contains("worker exited during startup"), "{error}");
+        assert_eq!(error.contains("--backend cpu"), hint, "{error}");
+        assert_eq!(error.matches("Requested ").count(), 1, "{error}");
+        assert!(!root.join("kirika/voices/retry").exists());
+    }
+    for (name, settings, args, expected) in [
+        ("retry", gpu, &["--backend", "cpu"][..], "using cpu"),
+        (
+            "gpu",
+            format!("{saved}backend = \"cpu\"\n"),
+            &["--backend", "gpu", "--device", "Mock GPU"][..],
+            "using vulkan",
+        ),
+    ] {
+        fs::write(&config, &settings)?;
+        let result = run(name, args, &std::env::current_exe()?)?;
+        let log = String::from_utf8(result.stderr)?;
+        assert!(result.status.success() && log.contains(expected), "{log}");
+        let report: Value = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(report["variants"].as_array().unwrap().len(), 6);
+        assert_eq!(fs::read_to_string(&config)?, settings);
+    }
     Ok(())
 }

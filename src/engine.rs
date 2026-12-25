@@ -3,7 +3,7 @@ use crate::{
     audio::{self, Clip},
     backend::Runtime,
     process::WorkerDir,
-    voices::Library,
+    voices::{Library, Plan},
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -62,7 +62,14 @@ fn worker_error(message: &str) -> Fault {
     )
 }
 
+struct WorkerModel<'a> {
+    id: &'a str,
+    cfg: &'a Config,
+    voices: Option<&'a Library>,
+}
+
 pub struct Worker {
+    model_id: String,
     family: Family,
     kokoro_voice: String,
     process: Child,
@@ -72,29 +79,79 @@ pub struct Worker {
 
 impl Worker {
     pub async fn start(cfg: &Config, runtime: &Runtime, voices: Option<&Library>) -> Result<Self> {
+        Self::launch(
+            runtime,
+            &[WorkerModel {
+                id: cfg.model_family.spec().id,
+                cfg,
+                voices,
+            }],
+            0,
+        )
+        .await
+    }
+
+    pub async fn registered(
+        registry: &crate::registry::Registry,
+        runtime: &Runtime,
+    ) -> Result<Self> {
+        let models = registry
+            .models
+            .iter()
+            // A reference model stays registered after its last voice is deleted.
+            .filter(|entry| !entry.list.voices.is_empty())
+            .map(|entry| WorkerModel {
+                id: &entry.id,
+                cfg: &entry.cfg,
+                voices: Some(&entry.library),
+            })
+            .collect::<Vec<_>>();
+        let primary = models
+            .iter()
+            .position(|model| model.id == registry.default_entry().id)
+            .context("default model has no voices")?;
+        Self::launch(runtime, &models, primary).await
+    }
+
+    async fn launch(
+        runtime: &Runtime,
+        entries: &[WorkerModel<'_>],
+        primary: usize,
+    ) -> Result<Self> {
+        let cfg = entries[primary].cfg;
         let dir = WorkerDir::open()?;
         let socket = dir.path().join("worker.sock");
         let file = dir.path().join("worker.json");
-        let spec = cfg.model_family.spec();
-        let mut model = json!({
-            "id":spec.id, "path":cfg.model, "family":spec.worker_family,
-            "task":"tts", "mode":"streaming", "device":runtime.device.index,
-        });
-        if let Some(speaker) = &cfg.qwen_speaker {
-            model["default_voice_preset"] = json!({"voice_id":speaker.to_ascii_lowercase()});
-        } else if matches!(cfg.model_family, Family::Higgs | Family::Qwen)
-            && let Some(voices) = voices
-        {
-            model["voice_presets"] = json!(voices.presets);
-            model["default_voice_preset"] = json!(voices.default_voice);
-        }
+        let models = entries
+            .iter()
+            .map(|entry| {
+                let cfg = entry.cfg;
+                let spec = cfg.model_family.spec();
+                let mut model = json!({
+                    "id":entry.id, "path":cfg.model, "family":spec.worker_family,
+                    "task":"tts", "mode":"streaming", "device":runtime.device.index,
+                });
+                if let Some(speaker) = &cfg.qwen_speaker {
+                    model["default_voice_preset"] =
+                        json!({"voice_id":speaker.to_ascii_lowercase()});
+                } else if matches!(cfg.model_family, Family::Higgs | Family::Qwen)
+                    && let Some(voices) = entry.voices
+                {
+                    model["voice_presets"] = json!(voices.presets);
+                    model["default_voice_preset"] = json!(voices.default_voice);
+                }
+                model
+            })
+            .collect::<Vec<_>>();
         let settings = json!({
             "host": format!("unix:{}", socket.display()),
-            "backend":runtime.backend, "lazy_load":false, "models":[model]
+            "backend":runtime.backend, "lazy_load":entries.len()>1, "max_loaded_models": cfg.max_loaded_models, "models":models
         });
         fs::write(&file, serde_json::to_vec(&settings)?)?;
         let mut command = runtime.command()?;
-        if cfg.model_family == Family::Kokoro
+        if entries
+            .iter()
+            .any(|entry| entry.cfg.model_family == Family::Kokoro)
             && std::env::var_os("AUDIOCPP_MECAB_LIBRARY").is_none()
             && let Some(path) = crate::language::private_mecab()
         {
@@ -108,7 +165,9 @@ impl Worker {
             .context("start audiocpp_server")?;
         // Reference-conditioned models can take minutes on a CPU.
         let speech_timeout = if runtime.backend == crate::backend::Backend::Cpu
-            && cfg.model_family != Family::Kokoro
+            && entries
+                .iter()
+                .any(|entry| entry.cfg.model_family != Family::Kokoro)
         {
             600
         } else {
@@ -141,7 +200,14 @@ impl Worker {
                         .error_for_status()?
                         .json()
                         .await?;
-                    check_device(&models, runtime.device.index, cfg.model_family)?;
+                    for entry in entries {
+                        check_device(
+                            &models,
+                            runtime.device.index,
+                            entry.cfg.model_family,
+                            entry.id,
+                        )?;
+                    }
                     return Ok::<(), anyhow::Error>(());
                 }
                 sleep(Duration::from_millis(20)).await;
@@ -152,6 +218,7 @@ impl Worker {
         Ok(Self {
             process,
             client,
+            model_id: entries[primary].id.into(),
             family: cfg.model_family,
             kokoro_voice: cfg.kokoro_voice.clone(),
             _dir: dir,
@@ -228,7 +295,17 @@ impl Worker {
         seed: u32,
         output: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<Clip> {
-        self.stream(text, voice, language, seed, output, None)
+        self.render(Plan::plain(text, voice, language), seed, output)
+            .await
+    }
+
+    pub async fn render(
+        &self,
+        plan: Plan<'_>,
+        seed: u32,
+        output: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<Clip> {
+        self.stream(plan, seed, output, None)
             .await?
             .context("missing speech")
     }
@@ -243,9 +320,7 @@ impl Worker {
     /// A detail is private until its complete duration has been checked.
     pub async fn detail(&self, text: &str, max_frames: usize) -> Result<Option<Clip>> {
         self.stream(
-            text,
-            self.diagnostic_voice(),
-            Some("en"),
+            Plan::plain(text, self.diagnostic_voice(), Some("en")),
             42,
             |_| Ok(()),
             Some(max_frames),
@@ -255,17 +330,23 @@ impl Worker {
 
     async fn stream(
         &self,
-        text: &str,
-        voice: Option<&str>,
-        language: Option<&str>,
+        plan: Plan<'_>,
         seed: u32,
         mut output: impl FnMut(&[u8]) -> Result<()>,
         limit: Option<usize>,
     ) -> Result<Option<Clip>> {
+        let Plan {
+            model,
+            text,
+            voice,
+            language,
+            instruction,
+        } = plan;
+        let (id, family) = model.unwrap_or((&self.model_id, self.family));
         let mut body = json!({
-            "model":self.family.spec().id, "input":text, "stream_format":"sse", "response_format":"pcm"
+            "model":id, "input":text, "stream_format":"sse", "response_format":"pcm"
         });
-        match self.family {
+        match family {
             Family::Higgs => {
                 body["options"] = json!({"seed":seed,"max_tokens":768,"stream_frames_per_event":8});
                 if let Some(name) = voice {
@@ -274,6 +355,9 @@ impl Worker {
             }
             Family::Qwen => {
                 body["options"] = json!({"seed":seed});
+                if let Some(instruction) = instruction {
+                    body["options"]["instruct"] = json!(instruction);
+                }
                 if let Some(tag) = language {
                     body["options"]["language"] = json!(
                         crate::language::qwen_code(tag).context("unsupported Qwen language")?
@@ -350,12 +434,12 @@ fn within_limit(buffered: usize, incoming: usize, limit: Option<usize>) -> Resul
     Ok(limit.is_none_or(|frames| (buffered + incoming) / 2 <= frames))
 }
 
-fn check_device(models: &Value, index: u32, family: Family) -> Result<()> {
+fn check_device(models: &Value, index: u32, family: Family, id: &str) -> Result<()> {
     let spec = family.spec();
     let model = models["data"]
         .as_array()
-        .and_then(|models| models.iter().find(|m| m["id"] == spec.id))
-        .with_context(|| format!("worker did not register {}", spec.id))?;
+        .and_then(|models| models.iter().find(|m| m["id"] == id))
+        .with_context(|| format!("worker did not register {id}"))?;
     ensure!(
         model["family"] == spec.worker_family && model["task"] == "tts",
         "expected {} TTS worker",
@@ -433,11 +517,11 @@ mod tests {
     #[test]
     fn verifies_gpu_index_on_the_registered_model() {
         let mut models = json!({"data":[{"id":"other","device":0},{"id":"higgs","device":1,"family":"higgs_audio_tts","task":"tts"}]});
-        assert!(check_device(&models, 1, Family::Higgs).is_ok());
-        assert!(check_device(&models, 0, Family::Higgs).is_err());
-        assert!(check_device(&json!({"data":[]}), 0, Family::Higgs).is_err());
+        assert!(check_device(&models, 1, Family::Higgs, "higgs").is_ok());
+        assert!(check_device(&models, 0, Family::Higgs, "higgs").is_err());
+        assert!(check_device(&json!({"data":[]}), 0, Family::Higgs, "higgs").is_err());
         models["data"][1]["family"] = json!("other");
-        assert!(check_device(&models, 1, Family::Higgs).is_err());
+        assert!(check_device(&models, 1, Family::Higgs, "higgs").is_err());
     }
 
     #[test]
