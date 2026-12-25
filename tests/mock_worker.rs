@@ -520,7 +520,7 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
         c
     };
     let out = command()
-        .args(["setup", "--yes", "--portable", "--headless", "--engine"])
+        .args(["setup", "headless", "--yes", "--portable", "--engine"])
         .arg(root.join("audiocpp_server"))
         .arg("--model")
         .arg(&model)
@@ -535,6 +535,37 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
     ensure!(voice.is_file() && home.join("config/token").is_file());
     let config = home.join("config/config.toml");
     let previous = fs::read(&config)?;
+    // The optional importer may already have been installed separately.
+    // No repeated setup should need curl for these existing components.
+    let import = home.join("import");
+    fs::create_dir_all(import.join("onnxruntime/lib"))?;
+    for file in [
+        "onnxruntime/lib/libonnxruntime.so",
+        "model.int8.onnx",
+        "tokens.txt",
+        "silero-v5.onnx",
+    ] {
+        fs::write(import.join(file), "external")?;
+    }
+    let curl = root.join("bin/curl");
+    fs::write(&curl, "#!/bin/sh\ntouch \"$HOME/downloaded\"\nexit 1\n")?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700))?;
+    for extra in [vec!["--with-import"], vec![]] {
+        let again = command()
+            .args(["setup", "--yes", "--models-dir"])
+            .arg(root)
+            .args(extra)
+            .output()
+            .await?;
+        ensure!(
+            again.status.success(),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
+        assert_eq!(fs::read(&config)?, previous);
+        assert!(!root.join("downloaded").exists());
+    }
     let kokoro = root.join("small.gguf");
     model_file(&kokoro, "kokoro_tts")?;
     let change = || {
@@ -592,6 +623,10 @@ async fn headless_setup_preserves_the_external_worker_and_model() -> Result<()> 
     );
     ensure!(!voice.exists() && !home.join("config/token").exists());
     ensure!(root.join("audiocpp_server").is_file() && model.is_file());
+    assert_eq!(
+        fs::read_to_string(import.join("model.int8.onnx"))?,
+        "external"
+    );
     Ok(())
 }
 

@@ -289,7 +289,7 @@ async fn saved_desktop_settings_work_across_cli_and_mcp_sessions() -> Result<()>
         // Client commands and the adapter start independently, in a different directory.
         let mut adapter = Adapter::launch(kirika(root).arg("mcp"), "2025-11-25").await?;
         let sent = kirika(root)
-            .args(["speak", "--http", "Testing the saved destination."])
+            .args(["notify", "Testing the saved destination."])
             .output()
             .await?;
         ensure!(
@@ -306,6 +306,7 @@ async fn saved_desktop_settings_work_across_cli_and_mcp_sessions() -> Result<()>
             .call("speak", json!({"text":"テストが完了しました。"}), false)
             .await?;
         let status = kirika(root)
+            .env("KIRIKA_PLAYBACK", "unused-for-status")
             .args(["status", second["id"].as_str().context("missing job ID")?])
             .output()
             .await?;
@@ -563,7 +564,7 @@ async fn exercise_controls() -> Result<()> {
     let (server, port) =
         listen(simulator(root).args(["--synthesis-ms", "10", "--playback-ms", "1000"])).await?;
     let mut adapter = Adapter::connect(root, &port, "2025-11-25").await?;
-    let doctor = cli(root, &port, &["doctor", "--remote-only", "--json"]).await?;
+    let doctor = cli(root, &port, &["doctor", "remote", "--json"]).await?;
     assert_eq!(doctor["ok"], true);
     let wait = cli(
         root,

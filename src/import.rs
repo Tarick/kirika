@@ -269,6 +269,17 @@ fn write_pair(dir: &Path, clip: &Candidate) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn tools_installed(tools: &Path) -> bool {
+    [
+        model::RUNTIME,
+        "model.int8.onnx",
+        "tokens.txt",
+        "silero-v5.onnx",
+    ]
+    .iter()
+    .all(|file| tools.join(file).is_file())
+}
+
 pub async fn run(name: String, opts: Options) -> Result<()> {
     let data = xdg("XDG_DATA_HOME", ".local/share")?;
     let root = data.join("voices");
@@ -290,14 +301,7 @@ pub async fn run(name: String, opts: Options) -> Result<()> {
     }
     let tools = opts.tools_dir.unwrap_or_else(|| data.join("import"));
     ensure!(
-        [
-            model::RUNTIME,
-            "model.int8.onnx",
-            "tokens.txt",
-            "silero-v5.onnx"
-        ]
-        .iter()
-        .all(|file| tools.join(file).is_file()),
+        tools_installed(&tools),
         "missing native voice analysis tools in {}. Run scripts/setup-import.sh or specify --tools-dir",
         tools.display()
     );

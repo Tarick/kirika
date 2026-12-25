@@ -1,0 +1,22 @@
+kirika  --help|-h --home --version|-V
+kirika cancel  --help|-h --home --port --server --token-file <id>!
+kirika completions(hidden)  --help|-h --home <shell>!
+kirika config  --help|-h --home --playback --reset --server --token-file
+kirika doctor  --help|-h --home --json --playback --port --server --token-file
+kirika doctor remote  --help|-h --home --json --playback --port --server --token-file
+kirika mcp  --help|-h --home --playback --port --server --token-file
+kirika mute  --for --help|-h --home --port --server --token-file
+kirika notify|speak  --emotion --event-id --expires-in --group --help|-h --home --language --output --pitch --playback --port --priority --profile --server --sfx --speed --style --token-file --voice --volume --wait <text>!
+kirika paths  --help|-h --home --json
+kirika queue  --help|-h --home --port --server --token-file
+kirika repair  --help|-h --home
+kirika setup  --claude --codex --help|-h --home --models-dir --move-home --move-models --playback --portable --server --token-file --yes|-y
+kirika setup client  --claude --codex --help|-h --home --models-dir --playback --portable --server --token-file --yes|-y
+kirika status  --help|-h --home --port --server --token-file <id>
+kirika stop  --help|-h --home --port --server --token-file
+kirika uninstall  --confirm-voices --dry-run --help|-h --home --purge --remove-models --yes|-y
+kirika unmute  --help|-h --home --port --server --token-file
+kirika update  --help|-h --home
+kirika voices  --help|-h --home
+kirika voices list  --help|-h --home --json --port --server --token-file
+kirika warmup  --help|-h --home --port --server --token-file

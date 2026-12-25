@@ -35,7 +35,7 @@ claude mcp get kirika
 
 Claude Code defaults to a private registration for the current project. For all your projects, add `--scope user` before `kirika` in the registration command. Open a new agent session after registering. To remove a registration, use `codex mcp remove kirika` or `claude mcp remove kirika` with the matching scope.
 
-Each client launches its own `kirika mcp` process over stdin and stdout. Both adapters share the HTTP service's worker. With default settings, run the local service and agents as the same desktop user with the same XDG config directory. For a custom port, pass the same `--port 9000` to `serve`, `mcp`, `voices list`, `status` and `speak --http`.
+Each client launches its own `kirika mcp` process over stdin and stdout. Both adapters share the HTTP service's worker. With default settings, run the local service and agents as the same desktop user with the same XDG config directory. For a custom port, pass the same `--port 9000` to `serve`, `mcp`, `voices list`, `status` and `notify`.
 
 ## On-demand startup
 

@@ -9,9 +9,12 @@ mod manifest;
 mod migrate;
 #[cfg(feature = "server")]
 mod selection;
+#[cfg(feature = "server")]
+pub(crate) use selection::Choice;
 
 use crate::{
-    Action, Cli,
+    cli::setup::{Common, Options, Role},
+    client,
     paths::{self, Paths},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -32,73 +35,20 @@ use std::{
 use crate::model::{HIGGS_FILE, KOKORO_FILE, MULTILINGUAL_FILE, QWEN_FILE};
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
-enum Startup {
+pub(crate) enum Startup {
     OnDemand,
     Login,
     Manual,
 }
 
-#[derive(Args, Default)]
-pub struct Options {
-    #[cfg(feature = "server")]
-    #[command(flatten)]
-    languages: crate::language::LanguageOptions,
-    /// Install CLI and MCP only, skipping local inference.
-    #[arg(long,conflicts_with_all=["headless","with_import","engine","systemd","model"])]
-    #[cfg_attr(feature = "server", arg(conflicts_with_all=["languages","add_language","language_voice"]))]
-    client: bool,
-    /// Prepare local inference without a desktop audio session.
-    #[arg(long)]
-    headless: bool,
-    /// Disable shortcuts, shell completions and external integrations. Requires a custom home.
-    #[arg(long,conflicts_with_all=["systemd","codex","claude"])]
-    portable: bool,
-    /// Store GGUF downloads here. Existing files remain user-owned.
-    #[arg(long, value_name = "DIR")]
-    models_dir: Option<PathBuf>,
-    /// Choose the speech model. Auto recomputes the hardware recommendation.
-    #[cfg(feature = "server")]
-    #[arg(long,value_enum,conflicts_with_all=["client","move_home","move_models"])]
-    model_family: Option<selection::Choice>,
-    /// Existing reference voice for Qwen3 Base or Higgs.
-    #[cfg(feature = "server")]
-    #[arg(long, value_parser=crate::speech::voice_name, conflicts_with_all=["client","move_home","move_models"])]
-    voice: Option<String>,
-    /// Use an existing GGUF file in place.
-    #[arg(long)]
-    model: Option<PathBuf>,
-    /// Use a local audio.cpp worker instead of downloading workers.
-    #[arg(long)]
-    engine: Option<PathBuf>,
-    /// Download offline voice import tools (requires FFmpeg).
-    #[arg(long)]
-    with_import: bool,
-    /// Local service startup. New installations default to on-demand for MCP.
-    #[arg(long, value_enum, conflicts_with_all=["client", "systemd", "move_home", "move_models"])]
-    startup: Option<Startup>,
-    /// Enable the user service at login (same as --startup login).
-    #[arg(long)]
-    systemd: bool,
-    /// Register the MCP adapter and install the kirika-mcp skill for Codex.
-    #[arg(long)]
-    codex: bool,
-    /// Register the MCP adapter and install the kirika-mcp skill for Claude Code at user scope.
-    #[arg(long)]
-    claude: bool,
-    /// Use defaults without prompts, including consent to download model weights.
-    #[arg(long, short)]
-    yes: bool,
-    /// Relocate managed weights and update the saved model path.
-    #[arg(long,conflicts_with_all=["move_home","model","models_dir"])]
-    move_models: Option<PathBuf>,
-    /// Relocate a managed installation to a new directory.
-    #[arg(long,conflicts_with_all=["models_dir","model"])]
-    move_home: Option<PathBuf>,
-}
-
 impl Options {
     fn login(&self) -> bool {
-        self.systemd || self.startup == Some(Startup::Login)
+        self.local.systemd || self.local.startup == Some(Startup::Login)
+    }
+
+    #[cfg(feature = "server")]
+    fn local_requested(&self) -> bool {
+        matches!(self.role, Role::Desktop | Role::Headless) || self.local != Default::default()
     }
 }
 
@@ -138,11 +88,8 @@ fn confirm(question: &str) -> Result<bool> {
     ))
 }
 
-pub fn wizard(cli: &mut Cli) -> Result<()> {
-    let Action::Setup(ref mut o) = cli.command else {
-        return Ok(());
-    };
-    if o.yes || o.move_models.is_some() || o.move_home.is_some() {
+pub fn choose_home(o: &Options, home: &mut Option<PathBuf>) -> Result<()> {
+    if o.common.yes || o.move_models.is_some() || o.move_home.is_some() {
         return Ok(());
     }
     ensure!(
@@ -151,75 +98,115 @@ pub fn wizard(cli: &mut Cli) -> Result<()> {
     );
     eprintln!("Kirika • Linux setup");
     #[cfg(feature = "server")]
-    if !o.languages.add_language.is_empty() {
+    if !o.local.languages.add_language.is_empty() {
         return Ok(());
     }
-    if cfg!(feature = "server") && !o.client && !o.headless {
+    if home.is_none() {
+        let p = Paths::at(None)?;
+        if absent(&p.manifest())?
+            && absent(&p.config.join("config.toml"))?
+            && absent(&p.config.join(crate::client::SETTINGS_FILE))?
+        {
+            let root = prompt("Application directory (Enter for XDG defaults)")?;
+            if !root.is_empty() {
+                *home = Some(root.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wizard(o: &mut Options, m: &Manifest, installed: bool) -> Result<()> {
+    if o.common.yes {
+        return Ok(());
+    }
+    #[cfg(feature = "server")]
+    if !o.local.languages.add_language.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "server")]
+    let configured = !absent(&m.paths.config.join("config.toml"))?;
+    #[cfg(feature = "server")]
+    if !installed && !configured && o.role == Role::Auto && !o.local_requested() {
         match prompt("Install [d]esktop, [c]lient or [h]eadless server? [d]")?.as_str() {
-            "c" | "client" => o.client = true,
-            "h" | "headless" => o.headless = true,
+            "c" | "client" => o.role = Role::Client,
+            "h" | "headless" => o.role = Role::Headless,
             "d" | "desktop" | "" => {}
             _ => bail!("unknown installation type"),
         }
     }
-    if cli.home.is_none() && env::var_os("KIRIKA_HOME").is_none() {
-        let root =
-            prompt("Application directory (Enter keeps the current layout or XDG defaults)")?;
-        if !root.is_empty() {
-            cli.home = Some(root.into());
-        }
+    if !installed
+        && m.paths.home.is_some()
+        && !o.common.portable
+        && !o.login()
+        && !o.common.codex
+        && !o.common.claude
+    {
+        o.common.portable = confirm("Portable installation without shortcuts or integrations?")?;
     }
-    if cli.home.is_some() && !o.portable && !o.login() && !o.codex && !o.claude {
-        o.portable = confirm("Portable installation without shortcuts or integrations?")?;
-    }
-    if cfg!(feature = "server") && !o.client {
-        if o.model.is_none() && o.models_dir.is_none() && env::var_os("KIRIKA_MODEL").is_none() {
+    #[cfg(feature = "server")]
+    if !installed && o.role != Role::Client {
+        if !configured
+            && o.local.model.is_none()
+            && o.common.models_dir.is_none()
+            && env::var_os("KIRIKA_MODEL").is_none()
+            && env::var_os("KIRIKA_MODELS_DIR").is_none()
+        {
             let choice = prompt("Models directory or existing GGUF file (Enter keeps default)")?;
             if !choice.is_empty() {
                 let p = PathBuf::from(choice);
                 if p.is_file() {
-                    o.model = Some(p)
+                    o.local.model = Some(p)
                 } else {
-                    o.models_dir = Some(p)
+                    o.common.models_dir = Some(p)
                 }
             }
         }
-        o.with_import = o.with_import || confirm("Include offline voice import tools?")?;
-        if !o.systemd && o.startup.is_none() {
-            let choices = if o.portable {
+        o.local.with_import =
+            o.local.with_import || confirm("Include offline voice import tools?")?;
+        if !o.local.systemd && o.local.startup.is_none() {
+            let choices = if o.common.portable {
                 "[o]n demand from MCP or [m]anually"
             } else {
                 "[o]n demand from MCP, at [l]ogin (systemd) or [m]anually"
             };
-            o.startup = match prompt(&format!(
+            o.local.startup = match prompt(&format!(
                 "Start HTTP {choices}? [Enter keeps current, default on demand]"
             ))?
             .as_str()
             {
                 "" => None,
                 "o" | "on-demand" => Some(Startup::OnDemand),
-                "l" | "login" if !o.portable => Some(Startup::Login),
+                "l" | "login" if !o.common.portable => Some(Startup::Login),
                 "m" | "manual" => Some(Startup::Manual),
                 _ => bail!("unknown startup mode"),
             };
         }
     }
-    if (o.client || !cfg!(feature = "server")) && cli.server.is_none() {
+    if o.role == Role::Client
+        && o.settings.server.is_none()
+        && let client::Settings {
+            server: None,
+            token_file,
+            ..
+        } = client::Settings::load(&m.paths.config.join(client::SETTINGS_FILE))?
+    {
         let server = prompt("Server host:port or URL (Enter to configure later)")?;
         if !server.is_empty() {
-            cli.server = Some(server);
-            if cli.token_file.is_none() {
+            o.settings.server = Some(server);
+            if o.settings.token_file.is_none() && token_file.is_none() {
                 let path = prompt("Path to private desktop token (Enter for default)")?;
                 if !path.is_empty() {
-                    cli.token_file = Some(path.into());
+                    o.settings.token_file = Some(path.into());
                 }
             }
         }
     }
-    if !o.portable {
-        o.codex = o.codex || confirm("Register MCP and install the kirika-mcp skill for Codex?")?;
-        o.claude =
-            o.claude || confirm("Register MCP and install the kirika-mcp skill for Claude Code?")?;
+    if !installed && !o.common.portable {
+        o.common.codex =
+            o.common.codex || confirm("Register MCP and install the kirika-mcp skill for Codex?")?;
+        o.common.claude = o.common.claude
+            || confirm("Register MCP and install the kirika-mcp skill for Claude Code?")?;
     }
     Ok(())
 }
@@ -332,68 +319,66 @@ fn preflight(p: &Paths) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(cli: Cli) -> Result<()> {
-    let Action::Setup(ref o) = cli.command else {
-        unreachable!()
-    };
+pub async fn run(mut options: Options) -> Result<()> {
     let p = Paths::current()?;
     preflight(&p)?;
-    if o.move_home.is_some() || o.move_models.is_some() {
-        #[cfg(feature = "server")]
-        ensure!(
-            o.languages.languages.is_empty()
-                && o.languages.add_language.is_empty()
-                && o.languages.language_voice.is_empty(),
-            "Change languages separately from moving the installation"
-        );
-        return migrate::relocate(&p, o);
+    if options.move_home.is_some() || options.move_models.is_some() {
+        return migrate::relocate(&p, &options);
     }
+    let installed = !absent(&p.manifest())?;
+    let mut initial = if installed {
+        Manifest::load(&p)?
+    } else {
+        Manifest::fresh(p.clone())?
+    };
+    if options.role == Role::Auto {
+        if initial.client || !cfg!(feature = "server") {
+            options.role = Role::Client;
+        } else if initial.headless {
+            options.role = Role::Headless;
+        }
+        // A client profile can predate the installer.
+        #[cfg(feature = "server")]
+        if !installed
+            && !options.local_requested()
+            && absent(&p.config.join("config.toml"))?
+            && (!options.settings.is_empty()
+                || client::Settings::load(&p.config.join(client::SETTINGS_FILE))?
+                    .server
+                    .is_some())
+        {
+            options.role = Role::Client;
+        }
+    }
+    options.common.portable |= initial.portable;
+    options.local.with_import |= initial.with_import;
+    wizard(&mut options, &initial, installed)?;
+    let o = &options;
+    let client = o.role == Role::Client;
     ensure!(
-        cli.port.is_none(),
-        "include the port in --server HOST:PORT for a client, or use serve --port PORT"
+        !installed || client == initial.client,
+        "use a separate home for a different installation type"
     );
-    let client = o.client || !cfg!(feature = "server");
     #[cfg(feature = "server")]
     ensure!(
-        !client
-            || (cli.backend.is_none()
-                && cli.device.is_none()
-                && o.model_family.is_none()
-                && o.languages.languages.is_empty()
-                && o.languages.add_language.is_empty()
-                && o.languages.language_voice.is_empty()),
-        "inference options require local inference"
+        !client || !o.local_requested(),
+        "local speech options require a desktop or headless installation"
     );
     ensure!(
-        !client
-            || !(o.systemd
-                || o.startup.is_some()
-                || o.headless
-                || o.with_import
-                || o.model.is_some()
-                || o.engine.is_some()),
-        "local speech options require a desktop build and installation"
-    );
-    ensure!(
-        !o.portable || p.home.is_some(),
+        !o.common.portable || p.home.is_some(),
         "--portable requires --home or KIRIKA_HOME"
     );
-    if !client {
-        ensure!(
-            cli.server.is_none() && cli.token_file.is_none() && cli.playback.is_none(),
-            "remote connection options require --client"
-        );
-    }
-    let mut initial = Manifest::fresh(p.clone())?;
-    if !absent(&p.manifest())? {
-        initial = Manifest::load(&p)?;
-    }
-    initial.portable |= o.portable;
     ensure!(
-        !initial.portable || !(o.login() || o.codex || o.claude),
+        client || o.settings.is_empty(),
+        "use kirika setup client for remote connection options"
+    );
+    initial.portable = o.common.portable;
+    ensure!(
+        !initial.portable || !(o.login() || o.common.codex || o.common.claude),
         "portable installs do not register external integrations"
     );
     if let Some(dir) = o
+        .common
         .models_dir
         .clone()
         .or_else(|| variable("KIRIKA_MODELS_DIR"))
@@ -405,6 +390,17 @@ pub async fn run(cli: Cli) -> Result<()> {
         );
         initial.models_dir = dir;
     }
+    let role = if client {
+        "Client"
+    } else if o.role == Role::Headless {
+        "Headless"
+    } else {
+        "Desktop"
+    };
+    eprintln!(
+        "Install     {role}{}",
+        if initial.portable { " (portable)" } else { "" }
+    );
     eprintln!("Executable  {}", p.executable.display());
     if !initial.portable {
         eprintln!("Install Bash and Zsh completions");
@@ -414,20 +410,23 @@ pub async fn run(cli: Cli) -> Result<()> {
         None
     } else {
         eprintln!("Models      {}", initial.models_dir.display());
-        Some(selection::choose(&initial, &cli, o).await?)
+        Some(selection::choose(&initial, o).await?)
     };
     if o.login() {
         eprintln!("Enable systemd login service");
-    } else if o.startup.is_some() && initial.files.values().any(|e| e.kind == Kind::Service) {
+    } else if o.local.startup.is_some() && initial.files.values().any(|e| e.kind == Kind::Service) {
         eprintln!("Disable and remove the managed systemd login service");
     }
-    if o.codex || o.claude {
+    if o.common.codex || o.common.claude {
         eprintln!("Register selected MCP integrations");
     }
     for path in integrations::selected_skills(&initial, o)? {
         eprintln!("Install or update skill {}", path.display());
     }
-    ensure!(o.yes || confirm("Proceed with installation?")?, "cancelled");
+    ensure!(
+        o.common.yes || confirm("Proceed with installation?")?,
+        "cancelled"
+    );
     initial.mkdir(&p.state)?;
     let guard = Manifest::lock(&p)?;
     if !absent(&p.manifest())? {
@@ -437,7 +436,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             "installation changed during setup, retry"
         );
         ensure!(
-            !o.portable || old.portable,
+            !o.common.portable || old.portable,
             "use a fresh directory for a portable installation"
         );
         ensure!(
@@ -455,8 +454,8 @@ pub async fn run(cli: Cli) -> Result<()> {
     let (mut restart, idle) = pause_and_lock(&initial)?;
     let mut m = initial;
     m.client = client;
-    m.headless = o.headless || m.headless;
-    m.with_import |= o.with_import;
+    m.headless = o.role == Role::Headless;
+    m.with_import = o.local.with_import;
     let config = m.paths.config.clone();
     m.mkdir(&config)?;
     install_binary(&mut m, &env::current_exe()?)?;
@@ -466,7 +465,7 @@ pub async fn run(cli: Cli) -> Result<()> {
     drop(guard);
     provision(
         &p,
-        &cli,
+        o,
         #[cfg(feature = "server")]
         plan,
     )
@@ -482,10 +481,14 @@ pub async fn run(cli: Cli) -> Result<()> {
         integrations::ready(&m)?;
     }
     eprintln!("Installed {}", p.executable.display());
-    if client && cli.server.is_none() {
+    if client
+        && client::Settings::load(&p.config.join(client::SETTINGS_FILE))?
+            .server
+            .is_none()
+    {
         eprintln!("Connect with kirika config --server HOST:PORT --token-file PATH");
     } else if client {
-        eprintln!("Check the remote connection with kirika doctor --remote-only");
+        eprintln!("Check the remote connection with kirika doctor remote");
     } else if !has_unit {
         if !m.manual_start {
             eprintln!("MCP starts HTTP on first use and unloads the model after 15 minutes idle.");
@@ -501,20 +504,15 @@ pub async fn run(cli: Cli) -> Result<()> {
 
 async fn provision(
     p: &Paths,
-    cli: &Cli,
+    o: &Options,
     #[cfg(feature = "server")] plan: Option<selection::Plan>,
 ) -> Result<()> {
     let _guard = Manifest::lock(p)?;
     let m = Manifest::load(p)?;
     if m.client {
         drop(_guard);
-        if cli.server.is_some() || cli.token_file.is_some() || cli.playback.is_some() {
-            crate::client::configure(
-                cli.server.clone(),
-                cli.token_file.clone(),
-                cli.playback,
-                false,
-            )?;
+        if !o.settings.is_empty() {
+            client::configure(&o.settings, false)?;
         }
         return Ok(());
     }
@@ -523,12 +521,7 @@ async fn provision(
         let mut m = m;
         let plan = match plan {
             Some(p) => p,
-            None => {
-                let Action::Setup(o) = &cli.command else {
-                    unreachable!()
-                };
-                selection::choose(&m, cli, o).await?
-            }
+            None => selection::choose(&m, o).await?,
         };
         let cfg = desktop::prepare(&mut m, plan).await?;
         drop(_guard);
@@ -565,10 +558,15 @@ pub async fn repair() -> Result<()> {
     integrations::shortcut(&mut m)?;
     completions::install(&mut m)?;
     drop(guard);
-    let cli = <Cli as clap::Parser>::parse_from(["kirika", "setup", "--yes"]);
     provision(
         &p,
-        &cli,
+        &Options {
+            common: Common {
+                yes: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
         #[cfg(feature = "server")]
         None,
     )

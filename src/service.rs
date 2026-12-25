@@ -1,13 +1,14 @@
 //! Authenticated HTTP API for the resident speech worker and simulator.
 use crate::{
     Config,
+    cli::server::{Listener, Live as LiveArgs, Serve, ServeMode},
     delivery::Delivery,
     live::Live,
     protocol::{
         ACK_HEADER, IDEMPOTENCY_KEY, JOB_HEADER, PCM_TYPE, PLAYBACK_HEADER, Playback,
         valid_event_id,
     },
-    queue::{Failure, Pipeline, Queue, Rejected, Simulation},
+    queue::{Failure, Pipeline, Queue, Rejected},
     speech::Speech,
     token, validate_text,
 };
@@ -21,72 +22,74 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use clap::Args;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{net::Ipv4Addr, path::Path as FsPath};
+use std::path::Path as FsPath;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
 const MAX_BODY: usize = 16 * 1024;
 
-#[derive(Args)]
-pub struct Options {
-    /// IPv4 address to listen on. Use 0.0.0.0 for all IPv4 interfaces.
-    #[arg(long, visible_alias = "host", default_value_t = Ipv4Addr::LOCALHOST)]
-    bind: Ipv4Addr,
-    /// Use the silent test pipeline without requiring a GPU or audio device.
-    #[arg(long)]
-    pub simulate: bool,
-    /// Disable server audio. Client playback and file export remain available.
-    #[arg(long, conflicts_with = "isolated_dir")]
-    headless: bool,
-    /// Route only to a private PipeWire monitor and save its WAVs in this new directory.
-    #[arg(long, conflicts_with = "simulate")]
-    isolated_dir: Option<std::path::PathBuf>,
-    /// Maximum waiting notifications, in addition to the one being processed.
-    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=256))]
-    queue_capacity: u16,
-    /// Background service managed by local MCP adapters.
-    #[arg(long, hide = true, conflicts_with = "simulate")]
-    on_demand: bool,
-    /// Release worker memory after this much idle time, e.g. 15m. Reload on demand.
-    #[arg(long, conflicts_with="simulate",value_parser=crate::protocol::duration_seconds,value_name="DURATION",
-          default_value_if("on_demand", "true", "15m"))]
-    idle_unload: Option<u64>,
-    #[command(flatten)]
-    simulation: Simulation,
-}
-
-pub async fn serve(dir: &FsPath, port: u16, opts: &Options, cfg: Option<Config>) -> Result<()> {
+pub async fn serve(dir: &FsPath, opts: Serve) -> Result<()> {
+    enum Source {
+        Live(Box<Config>, Option<std::path::PathBuf>),
+        Simulated(crate::queue::Simulation),
+    }
+    let Serve { mode, live } = opts;
+    let (listener, source, on_demand, idle_unload) = match mode {
+        Some(ServeMode::Simulate {
+            listener,
+            simulation,
+        }) => (listener, Source::Simulated(simulation), false, None),
+        None => {
+            let LiveArgs {
+                listener,
+                inference,
+                isolated_dir,
+                on_demand,
+                idle_unload,
+            } = live;
+            let cfg = Config::load(&dir.join("config.toml"), &inference)?;
+            (
+                listener,
+                Source::Live(Box::new(cfg), isolated_dir),
+                on_demand,
+                idle_unload,
+            )
+        }
+    };
+    let Listener {
+        port,
+        bind,
+        headless,
+        queue_capacity,
+    } = listener;
+    let port = port.unwrap_or(crate::protocol::DEFAULT_PORT);
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let secret = token::load_or_create(dir)?;
-    let listener = TcpListener::bind((opts.bind, port))
+    let listener = TcpListener::bind((bind, port))
         .await
-        .with_context(|| format!("bind Kirika on {}:{port}", opts.bind))?;
-    if !opts.bind.is_loopback() {
+        .with_context(|| format!("bind Kirika on {}:{port}", bind))?;
+    if !bind.is_loopback() {
         eprintln!(
             "Warning: Kirika is listening beyond loopback. HTTP sends the bearer token and text unencrypted. Restrict access to trusted clients and use an encrypted connection."
         );
     }
-    let mut pipeline = match cfg {
-        Some(cfg) => Pipeline::Live(Box::new(
-            Live::new(cfg, opts.isolated_dir.clone(), opts.headless).await?,
-        )),
-        None => Pipeline::Simulated {
-            simulation: opts.simulation,
-            headless: opts.headless,
+    let mut pipeline = match source {
+        Source::Live(cfg, isolated_dir) => {
+            Pipeline::Live(Box::new(Live::new(*cfg, isolated_dir, headless).await?))
+        }
+        Source::Simulated(simulation) => Pipeline::Simulated {
+            simulation,
+            headless,
         },
     };
     let (queue, mut consumer) =
-        Queue::configured(opts.queue_capacity.into(), &pipeline, Delivery::load(dir)?)?;
-    consumer.idle_unload = opts.idle_unload.map(std::time::Duration::from_secs);
-    let control = opts
-        .on_demand
-        .then(|| crate::demand::listen(dir))
-        .transpose()?;
+        Queue::configured(queue_capacity.into(), &pipeline, Delivery::load(dir)?)?;
+    consumer.idle_unload = idle_unload.map(std::time::Duration::from_secs);
+    let control = on_demand.then(|| crate::demand::listen(dir)).transpose()?;
     let mut shutdown_peer = None;
     let mode = queue.mode();
     let app = router(queue, secret);
@@ -97,7 +100,7 @@ pub async fn serve(dir: &FsPath, port: u16, opts: &Options, cfg: Option<Config>)
     let result = tokio::select! {
         result = axum::serve(listener, app) => result.context("serve HTTP"),
         result = consumer.run(&mut pipeline) => result,
-        result = crate::demand::log::maintain(), if opts.on_demand => result.context("rotate service log"),
+        result = crate::demand::log::maintain(), if on_demand => result.context("rotate service log"),
         peer = crate::demand::wait_for_shutdown(control) => {
             shutdown_peer = Some(peer?);
             Ok(())

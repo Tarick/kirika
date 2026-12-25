@@ -2,7 +2,7 @@
 //! at runtime. Never implicitly change a saved voice family.
 use super::{Manifest, Options, desktop, prompt, variable};
 use crate::{
-    Cli, Config, Family,
+    Config, Family,
     backend::{Mode, Runtime},
     language, model,
 };
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use std::{fs, path::PathBuf, process::Command};
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq)]
 pub enum Choice {
     Auto,
     Higgs,
@@ -297,7 +297,7 @@ fn recorded_family(m: &Manifest, choice: Option<Choice>) -> Result<Option<Family
     Ok(family)
 }
 
-pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
+pub async fn choose(m: &Manifest, o: &Options) -> Result<Plan> {
     let saved = desktop::saved(&m.paths)?;
     let saved_family = saved.as_ref().map(|c| c.model_family);
     let mut cfg = saved.unwrap_or_else(|| Config {
@@ -314,17 +314,21 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
         voice_dir: m.paths.data.join("voices/test"),
         model: PathBuf::new(),
     });
-    cfg.configure_languages(&o.languages)?;
-    if !o.yes && o.languages.languages.is_empty() && o.languages.add_language.is_empty() {
+    cfg.configure_languages(&o.local.languages)?;
+    if saved_family.is_none()
+        && !o.common.yes
+        && o.local.languages.languages.is_empty()
+        && o.local.languages.add_language.is_empty()
+    {
         ask_languages(&mut cfg)?;
     }
-    if let Some(engine) = &o.engine {
+    if let Some(engine) = &o.local.engine {
         cfg.engine = Some(engine.canonicalize()?);
         cfg.cuda_engine = cfg.engine.clone();
         cfg.vulkan_engine = cfg.engine.clone();
     }
-    let external = o.model.clone().or_else(|| {
-        if o.models_dir.is_none() {
+    let external = o.local.model.clone().or_else(|| {
+        if o.common.models_dir.is_none() {
             variable("KIRIKA_MODEL")
         } else {
             None
@@ -336,12 +340,20 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
     } else {
         None
     };
-    let mut choice = o.model_family;
-    let mut backend = cli.backend;
-    let mut device = cli.device.clone();
+    let mut choice = o.local.model_family;
+    let mut backend = o.local.inference.backend;
+    let mut device = o.local.inference.device.clone();
     let prior_backend = cfg.backend;
     let prior_device = cfg.device.clone();
-    let new_directory = o.models_dir.is_some() || variable("KIRIKA_MODELS_DIR").is_some();
+    // Repeating the current directory must not discard a custom filename or
+    // a packaged Qwen speaker. Only redirect when the location changes.
+    let previous = if cfg.model.as_os_str().is_empty() {
+        m.model.as_ref()
+    } else {
+        Some(&cfg.model)
+    };
+    let new_directory = (o.common.models_dir.is_some() || variable("KIRIKA_MODELS_DIR").is_some())
+        && previous.and_then(|p| p.parent()) != Some(&m.models_dir);
     let prior_family = if saved_family.is_some() || external.is_some() || new_directory {
         saved_family
     } else {
@@ -364,7 +376,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
         let family = pinned.unwrap_or_else(|| {
             if higgs_only {
                 Family::Higgs
-            } else if !o.languages.language_voice.is_empty() {
+            } else if !o.local.languages.language_voice.is_empty() {
                 Family::Kokoro
             } else {
                 recommend(cfg.backend, budget)
@@ -374,7 +386,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
         let mut selected = external.clone().or_else(|| {
             if new_directory
                 || prior_family != Some(family)
-                || (cfg.qwen_speaker.is_some() && o.voice.is_some())
+                || (cfg.qwen_speaker.is_some() && o.local.voice.is_some())
             {
                 return None;
             }
@@ -412,6 +424,9 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
                 || selected
                     .as_deref()
                     .is_some_and(|p| p.ends_with(model::MULTILINGUAL_FILE))
+                || (selected.is_none()
+                    && !m.models_dir.join(model::KOKORO_FILE).exists()
+                    && m.models_dir.join(model::MULTILINGUAL_FILE).is_file())
             {
                 spec = &model::MULTILINGUAL;
             }
@@ -420,7 +435,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
         preview(
             family,
             spec,
-            pinned.is_none() && !higgs_only && o.languages.language_voice.is_empty(),
+            pinned.is_none() && !higgs_only && o.local.languages.language_voice.is_empty(),
             cfg.backend,
             &effective,
             budget,
@@ -448,7 +463,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
         if let Err(error) = cfg.check_languages() {
             eprintln!("{error}");
         }
-        if !o.yes {
+        if !o.common.yes {
             let input =
                 prompt("Enter to keep, or change [languages/voices/model/hardware/device/detect]")?;
             match input.as_str() {
@@ -498,10 +513,13 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
                 }
             }
         }
-        if family != Family::Qwen || selected.as_ref() != Some(&cfg.model) || o.voice.is_some() {
+        if family != Family::Qwen
+            || selected.as_ref() != Some(&cfg.model)
+            || o.local.voice.is_some()
+        {
             cfg.qwen_speaker = None;
         }
-        if let Some(name) = &o.voice {
+        if let Some(name) = &o.local.voice {
             ensure!(family != Family::Kokoro, "use --language-voice for Kokoro");
             cfg.select_voice(name, false)?;
         }
@@ -511,7 +529,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
         }
         cfg.check_languages()?;
         ensure!(
-            family == Family::Kokoro || o.languages.language_voice.is_empty(),
+            family == Family::Kokoro || o.local.languages.language_voice.is_empty(),
             "--language-voice requires --model-family kokoro"
         );
         if cfg.needs_japanese() {
@@ -551,7 +569,7 @@ pub async fn choose(m: &Manifest, cli: &Cli, o: &Options) -> Result<Plan> {
             );
         }
         return Ok(Plan {
-            interactive: !o.yes,
+            interactive: !o.common.yes,
             cfg,
             selected,
             spec,
@@ -619,7 +637,7 @@ mod tests {
 
     #[tokio::test]
     async fn adding_japanese_upgrades_only_the_compact_model() -> Result<()> {
-        use crate::{Action, paths::Paths};
+        use crate::{Action, Cli, paths::Paths};
         use clap::Parser;
         let dir = tempfile::tempdir()?;
         let m = Manifest::fresh(Paths::at(Some(dir.path().into()))?)?;
@@ -644,10 +662,10 @@ mod tests {
                     .into_iter()
                     .chain(args.iter().copied()),
             )?;
-            let Action::Setup(o) = &cli.command else {
+            let Action::Setup(o) = cli.command else {
                 unreachable!()
             };
-            choose(&m, &cli, o).await
+            choose(&m, &(*o).into()).await
         };
         let plan = run(&["--add-language", "es"]).await?;
         assert_eq!(plan.selected.as_ref(), Some(&compact));
@@ -682,7 +700,7 @@ mod tests {
 
     #[tokio::test]
     async fn preview_uses_the_actual_worker_and_preserves_saved_choices() -> Result<()> {
-        use crate::{Action, paths::Paths};
+        use crate::{Action, Cli, paths::Paths};
         use clap::Parser;
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
@@ -703,10 +721,10 @@ mod tests {
                 .into_iter()
                 .chain(args.iter().copied()),
             )?;
-            let Action::Setup(o) = &cli.command else {
+            let Action::Setup(o) = cli.command else {
                 unreachable!()
             };
-            choose(&m, &cli, o).await
+            choose(&m, &(*o).into()).await
         };
         for (gib, expected) in [(4, Family::Kokoro), (12, Family::Higgs)] {
             let inventory = serde_json::json!({"devices":[{"backend":"cuda","type":"gpu","description":"NVIDIA","name":"CUDA0","index":0,"memory":{"total_bytes":(gib as u64)<<30,"free_bytes":(gib as u64)<<30}}]});

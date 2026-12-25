@@ -36,7 +36,12 @@ pub(super) fn paths(m: &Manifest) -> Result<[(Shell, PathBuf); 2]> {
 }
 
 pub fn print(shell: Shell) {
-    clap_complete::generate(shell, &mut Cli::command(), "kirika", &mut io::stdout());
+    clap_complete::generate(
+        shell,
+        &mut crate::Cli::command(),
+        "kirika",
+        &mut io::stdout(),
+    );
 }
 
 pub fn install(m: &mut Manifest) -> Result<()> {

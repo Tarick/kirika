@@ -73,18 +73,28 @@ fn endpoint(address: &str, port: Option<u16>) -> Result<Url> {
 
 pub(crate) const SETTINGS_FILE: &str = "client.json";
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(clap::Args, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Settings {
+pub(crate) struct Settings {
+    /// Save an HTTP destination, including the port if needed.
+    #[arg(long, value_name = "HOST[:PORT] or URL")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    server: Option<String>,
+    pub server: Option<String>,
+    /// Save the path to the private token file.
+    #[arg(long, value_name = "PATH")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    token_file: Option<PathBuf>,
+    pub token_file: Option<PathBuf>,
+    /// Save the playback destination for HTTP speech.
+    #[arg(long, value_enum)]
     #[serde(skip_serializing_if = "Option::is_none")]
     playback: Option<Playback>,
 }
 
 impl Settings {
+    pub fn is_empty(&self) -> bool {
+        self.server.is_none() && self.token_file.is_none() && self.playback.is_none()
+    }
+
     fn validate(&self) -> Result<()> {
         if let Some(address) = &self.server {
             endpoint(address, None)?;
@@ -95,7 +105,7 @@ impl Settings {
         Ok(())
     }
 
-    fn load(path: &Path) -> Result<Self> {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
@@ -116,33 +126,24 @@ impl Settings {
 
 // Only explicit updates are persisted. Neither the environment nor the credential
 // contents should become part of the settings file.
-pub fn configure(
-    server: Option<String>,
-    token_file: Option<PathBuf>,
-    playback: Option<Playback>,
-    reset: bool,
-) -> Result<()> {
+pub fn configure(updates: &Settings, reset: bool) -> Result<()> {
     let dir = xdg("XDG_CONFIG_HOME", ".config")?;
     let path = dir.join(SETTINGS_FILE);
     if reset {
-        ensure!(
-            server.is_none() && token_file.is_none() && playback.is_none(),
-            "--reset cannot be combined with --server, --token-file or --playback"
-        );
         return crate::setup::reset_client_settings(&path);
     }
     let mut settings = Settings::load(&path)?;
-    if server.is_none() && token_file.is_none() && playback.is_none() {
+    if updates.is_empty() {
         println!("{}", serde_json::to_string_pretty(&settings)?);
         return Ok(());
     }
-    if server.is_some() {
-        settings.server = server;
+    if updates.server.is_some() {
+        settings.server.clone_from(&updates.server);
     }
-    if playback.is_some() {
-        settings.playback = playback;
+    if updates.playback.is_some() {
+        settings.playback = updates.playback;
     }
-    if let Some(file) = token_file {
+    if let Some(file) = &updates.token_file {
         ensure!(!file.as_os_str().is_empty(), "empty --token-file");
         settings.token_file = Some(std::path::absolute(file)?);
     }

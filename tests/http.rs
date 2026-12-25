@@ -48,7 +48,7 @@ fn simulator(config: &Path) -> Command {
             .expect("set KIRIKA_TEST_SERVER_BIN to a full Kirika build for simulator tests"),
         config,
     );
-    command.args(["serve", "--simulate"]);
+    command.args(["serve", "simulate"]);
     command
 }
 
@@ -312,7 +312,17 @@ async fn loopback_cli_and_restart() -> Result<()> {
         eprintln!("CLI acknowledgement in {:?}", start_time.elapsed());
         assert_eq!(first["state"], "queued");
         let next = cli(dir, &port, &["speak", "--http", "テストが成功しました。"]).await?;
-        let replay = cli(dir, &port, &args).await?;
+        let replay = cli(
+            dir,
+            &port,
+            &[
+                "notify",
+                "--event-id",
+                "build-1",
+                "All twelve tests passed.",
+            ],
+        )
+        .await?;
         assert_eq!(replay["id"], first["id"]);
         assert_eq!(replay["replayed"], true);
         let id = next["id"].as_str().unwrap();

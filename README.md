@@ -3,7 +3,7 @@
 Kirika reads notifications aloud on Linux. Hear when your tests pass or when [Codex or Claude Code](docs/agents.md) needs your input.
 
 ```sh
-cargo test && kirika speak --http 'All tests passed.'
+cargo test && kirika notify 'All tests passed.'
 ```
 
 Speech runs locally. One [audio.cpp](https://github.com/0xShug0/audio.cpp) worker stays ready between messages and streams audio to PipeWire. You can listen on the server, [on another computer](docs/remote.md), or on both.
@@ -21,14 +21,14 @@ cargo build --release --locked
 Run the simulator to test the CLI without downloading a model or setting up audio.
 
 ```sh
-./target/release/kirika serve --simulate
+./target/release/kirika serve simulate
 ```
 
 Open a second terminal in the same directory and send a test message.
 
 ```sh
 ./target/release/kirika status
-./target/release/kirika speak --http --wait 'The build finished.'
+./target/release/kirika notify --wait 'The build finished.'
 ```
 
 Look for `"mode":"simulated"` in the status and `"state":"played"` in the result. The simulator makes no sound. Press **Ctrl+C** in the first terminal before starting desktop setup.
@@ -61,12 +61,16 @@ In another terminal, check for `"ready":true` and `"mode":"live"`, then send a m
 
 ```sh
 kirika status
-kirika speak --http --wait 'Your build is ready.'
+kirika notify --wait 'Your build is ready.'
 ```
 
-**Use `--http` while the server is running.** In the desktop build, plain `kirika speak` starts its own worker and requires the server to be stopped.
+**Use `notify` while the server is running.** In the desktop build, plain `kirika speak` starts its own worker and requires the server to be stopped.
 
 ## Everyday commands
+
+Use `kirika COMMAND --help` for options specific to a command, including nested commands such as `kirika voices import --help`. For example, `voices list` accepts HTTP connection options, while `voices import` reads recordings locally. Use `kirika notify` for HTTP speech in both builds. In the client-only build, `speak` is an alias for `notify`.
+
+For help with one mode, use `kirika setup client --help`, `kirika doctor remote --help` or `kirika serve simulate --help`. Put options after the complete command name. Existing scripts using `speak --http`, `serve --simulate`, `setup --client`, `setup --headless`, `doctor --local-only` and `doctor --remote-only` continue to work.
 
 | Task | Command |
 | --- | --- |
@@ -76,8 +80,8 @@ kirika speak --http --wait 'Your build is ready.'
 | Stop all speech and clear the queue | `kirika stop` |
 | Shut down the on-demand HTTP service | `kirika shutdown` |
 | Mute for 30 minutes or resume early | `kirika mute --for 30m` or `kirika unmute` |
-| Save a WAV silently | `kirika speak --http --output build.wav 'Build complete.'` |
-| Diagnose a problem | `kirika doctor` |
+| Save a WAV silently | `kirika notify --output build.wav 'Build complete.'` |
+| Diagnose a problem | `kirika doctor`, `kirika doctor local` or `kirika doctor remote` |
 
 By default, server playback returns a job ID as soon as the message joins the queue. Add `--wait` when a script needs to know whether playback succeeded.
 

@@ -24,7 +24,7 @@ pub async fn launch(port: u16) -> Result<Launch> {
         });
     };
     ensure!(
-        port == crate::DEFAULT_PORT,
+        port == crate::protocol::DEFAULT_PORT,
         "managed kirika.service uses the default port"
     );
     entry.check(unit)?;

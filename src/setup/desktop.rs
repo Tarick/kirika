@@ -163,20 +163,51 @@ fn unpack(archive: &Path, dir: &Path, files: &[&str]) -> Result<()> {
     )
 }
 
-fn worker_ready(m: &Manifest, dest: &Path, cuda: bool, qwen: bool) -> Result<bool> {
+#[derive(Debug, Default, PartialEq)]
+struct WorkerDownloads {
+    worker: bool,
+    runtime: bool,
+    nccl: bool,
+}
+
+// A CUDA install has three separate archives. Adding a model spec or
+// restoring one library should not fetch the other archives again.
+fn worker_downloads(m: &Manifest, dest: &Path, cuda: bool, qwen: bool) -> Result<WorkerDownloads> {
     let version = dest.join(WORKER_VERSION);
-    Ok(ready(m, dest, "audiocpp_server", Kind::Worker)?
-        && m.files.contains_key(&version)
-        && fs::read_to_string(version)? == AUDIO_TAG
-        && m.files
-            .contains_key(&dest.join("model_specs/higgs_audio_tts.json"))
-        && m.files
-            .contains_key(&dest.join("model_specs/kokoro_tts.json"))
-        && (!qwen
-            || (m
-                .files
-                .contains_key(&dest.join("model_specs/qwen3_tts.json"))
-                && (cuda || m.files.contains_key(&dest.join("audiocpp_gguf"))))))
+    let mut need = WorkerDownloads::default();
+    for (path, entry) in &m.files {
+        if entry.kind != Kind::Worker || !path.starts_with(dest) {
+            continue;
+        }
+        if !absent(path)? {
+            entry.check(path)?;
+        } else if cuda && path.starts_with(dest.join("lib")) {
+            if path.ends_with("libnccl.so.2") || path.ends_with("libnccl.so.2.25.1") {
+                need.nccl = true;
+            } else {
+                need.runtime = true;
+            }
+        } else {
+            need.worker = true;
+        }
+    }
+    if !m.files.contains_key(&version)
+        || absent(&version)?
+        || fs::read_to_string(version)? != AUDIO_TAG
+    {
+        return Ok(WorkerDownloads {
+            worker: true,
+            runtime: cuda,
+            nccl: cuda,
+        });
+    }
+    let tracked = |name: &str| m.files.contains_key(&dest.join(name));
+    need.worker |= !tracked("audiocpp_server")
+        || !tracked("model_specs/higgs_audio_tts.json")
+        || !tracked("model_specs/kokoro_tts.json")
+        || (qwen
+            && (!tracked("model_specs/qwen3_tts.json") || (!cuda && !tracked("audiocpp_gguf"))));
+    Ok(need)
 }
 
 fn publish_worker(
@@ -232,9 +263,13 @@ fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
     let qwen = family == Family::Qwen
         || m.files
             .contains_key(&dest.join("model_specs/qwen3_tts.json"));
-    if worker_ready(m, &dest, cuda, qwen)? {
+    let needed = worker_downloads(m, &dest, cuda, qwen)?;
+    if needed == WorkerDownloads::default() {
+        eprintln!("Reusing audio.cpp {AUDIO_TAG} {name} worker");
         return Ok(exe);
     }
+    m.may_replace(&exe, Kind::Worker)
+        .context("use --engine to select an independently installed worker")?;
     let data = m.paths.data.clone();
     m.mkdir(&data)?;
     let temp = tempfile::tempdir_in(&data)?;
@@ -270,21 +305,27 @@ fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
     if qwen {
         files.push("./model_specs/qwen3_tts.json");
     }
-    if cuda {
+    if cuda && needed.worker {
         let worker = fetch(
             "cuda",
             format!("{audio}-bin-ubuntu-x64-cuda12.8-colab.tar.gz"),
             "75d16b23bbfa6deca87ce5c9ca3933cf97831f0bbd7b6ea8738feb8b5e078312",
         )?;
         unpack(&worker, &stage, &files)?;
-        let lib = stage.join("lib");
+    }
+    let lib = stage.join("lib");
+    if needed.runtime || needed.nccl {
         fs::create_dir(&lib)?;
+    }
+    if needed.runtime {
         let runtime = fetch(
             "cudart",
             format!("{audio}-cudart-ubuntu-x64-cuda12.8.tar.gz"),
             "b46bc4a875e74e773a216946a80b57f81c669a7181ec65975aae1d5671cbef41",
         )?;
         unpack(&runtime, &lib, &[])?;
+    }
+    if needed.nccl {
         let pkg=fetch(
             "nccl",
             "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/libnccl2_2.25.1-1+cuda12.8_amd64.deb".into(),
@@ -298,7 +339,8 @@ fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
                 lib.join(file),
             )?;
         }
-    } else {
+    }
+    if !cuda {
         let worker = fetch(
             "vulkan",
             format!("{audio}-bin-ubuntu-x64-vulkan-portable.tar.gz"),
@@ -317,13 +359,34 @@ fn worker(m: &mut Manifest, cuda: bool, family: Family) -> Result<PathBuf> {
 
 fn importer(m: &mut Manifest) -> Result<()> {
     let dest = m.paths.data.join("import");
-    if ready(m, &dest, "model.int8.onnx", Kind::Import)? {
+    let managed = m.files.values().any(|e| e.kind == Kind::Import);
+    // The standalone setup-import.sh also installs here. Never adopt its files.
+    if (!managed || ready(m, &dest, "model.int8.onnx", Kind::Import)?)
+        && crate::import::tools_installed(&dest)
+    {
+        eprintln!("Reusing voice import tools in {}", dest.display());
         return Ok(());
     }
     let data = m.paths.data.clone();
     m.mkdir(&data)?;
     space(&data, 700_000_000)?;
     let stage = tempfile::tempdir_in(&data)?;
+    // The script checks the pinned hashes before reusing these inputs.
+    // Work on copies so a failed download never changes an installed file.
+    for (path, entry) in &m.files {
+        if entry.kind == Kind::Import
+            && path.parent() == Some(&dest)
+            && (path.ends_with("silero-v5.onnx")
+                || matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("tgz" | "bz2")
+                ))
+            && !absent(path)?
+            && path.symlink_metadata()?.is_file()
+        {
+            fs::copy(path, stage.path().join(path.file_name().unwrap()))?;
+        }
+    }
     checked(
         Command::new("bash")
             .arg("-c")
@@ -663,24 +726,68 @@ mod tests {
             m.record(&dest.join(file), Kind::Worker)?;
             fs::write(stage.join(file), "new")?;
         }
-        assert!(!worker_ready(&m, &dest, false, true)?);
+        assert!(worker_downloads(&m, &dest, false, true)?.worker);
         publish_worker(&mut m, &stage, &dest, vec![])?;
         let mut m = Manifest::load(&paths)?;
-        assert!(worker_ready(&m, &dest, false, true)?);
+        assert_eq!(
+            worker_downloads(&m, &dest, false, true)?,
+            WorkerDownloads::default()
+        );
         for file in files {
             assert_eq!(fs::read_to_string(dest.join(file))?, "new");
         }
 
         fs::write(dest.join(WORKER_VERSION), "older")?;
         m.record(&dest.join(WORKER_VERSION), Kind::Worker)?;
-        assert!(!worker_ready(&m, &dest, false, true)?);
+        assert!(worker_downloads(&m, &dest, false, true)?.worker);
         fs::write(dest.join("LICENSE"), "user file")?;
         fs::write(stage.join("LICENSE"), "new")?;
         assert!(publish_worker(&mut m, &stage, &dest, vec![]).is_err());
         assert_eq!(fs::read_to_string(dest.join("LICENSE"))?, "user file");
-        assert!(!worker_ready(&m, &dest, false, true)?);
+        assert!(worker_downloads(&m, &dest, false, true)?.worker);
         fs::write(dest.join("audiocpp_server"), "edited")?;
-        assert!(worker_ready(&m, &dest, false, true).is_err());
+        assert!(worker_downloads(&m, &dest, false, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_current_cuda_install_reuses_each_intact_archive() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths::at(Some(tmp.path().join("home")))?;
+        let mut m = Manifest::fresh(paths.clone())?;
+        let dest = paths.data.join("engines/cuda");
+        m.mkdir(&dest.join("model_specs"))?;
+        m.mkdir(&dest.join("lib"))?;
+        for file in [
+            WORKER_VERSION,
+            "audiocpp_server",
+            "model_specs/higgs_audio_tts.json",
+            "model_specs/kokoro_tts.json",
+            "lib/libcudart.so",
+            "lib/libnccl.so.2",
+        ] {
+            fs::write(dest.join(file), AUDIO_TAG)?;
+            m.record(&dest.join(file), Kind::Worker)?;
+        }
+        assert_eq!(
+            worker_downloads(&m, &dest, true, false)?,
+            WorkerDownloads::default()
+        );
+        assert_eq!(
+            worker_downloads(&m, &dest, true, true)?,
+            WorkerDownloads {
+                worker: true,
+                ..Default::default()
+            }
+        );
+        fs::remove_file(dest.join("lib/libnccl.so.2"))?;
+        assert_eq!(
+            worker_downloads(&m, &dest, true, false)?,
+            WorkerDownloads {
+                nccl: true,
+                ..Default::default()
+            }
+        );
         Ok(())
     }
 

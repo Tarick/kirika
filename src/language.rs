@@ -20,7 +20,7 @@ const HIGGS_SAMPLES: &[(&str, &str)] = &[
     ("uk", "Усі тести пройдено."),
 ];
 
-#[derive(clap::Args, Default)]
+#[derive(clap::Args, Default, PartialEq)]
 pub struct LanguageOptions {
     /// Languages to test and use for voice selection, e.g. en,ja. The first is the default.
     #[arg(long, value_delimiter = ',', conflicts_with = "add_language")]

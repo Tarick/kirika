@@ -1,5 +1,5 @@
 //! The public speech request is shared by the CLI, HTTP service and MCP adapter.
-use clap::{Args, ValueEnum};
+use clap::ValueEnum;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
@@ -37,13 +37,12 @@ pub(crate) fn language_name(name: &str) -> Result<String, &'static str> {
     }
 }
 
-#[derive(Args, Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Speech {
     /// Short plain text in the language you want spoken. Omit secrets, raw logs and model tags.
     pub text: String,
     /// Name from list_voices. Omit to use the server default.
-    #[arg(long, value_parser = voice_name)]
     #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"))]
     #[serde(
         default,
@@ -52,7 +51,6 @@ pub struct Speech {
     )]
     pub voice: Option<String>,
     /// Emotional tone. Omit for the voice's usual delivery.
-    #[arg(long, value_enum)]
     #[serde(
         default,
         deserialize_with = "control",
@@ -60,7 +58,6 @@ pub struct Speech {
     )]
     pub(crate) emotion: Option<Emotion>,
     /// One vocal sound at the start. Kirika supplies the sound cue.
-    #[arg(long, value_enum)]
     #[serde(
         default,
         deserialize_with = "control",
@@ -68,7 +65,6 @@ pub struct Speech {
     )]
     pub(crate) sfx: Option<Sfx>,
     /// Speaking style.
-    #[arg(long, value_enum)]
     #[serde(
         default,
         deserialize_with = "control",
@@ -76,7 +72,6 @@ pub struct Speech {
     )]
     pub(crate) style: Option<Style>,
     /// Speed relative to the voice's normal pace.
-    #[arg(long, value_enum)]
     #[serde(
         default,
         deserialize_with = "control",
@@ -84,7 +79,6 @@ pub struct Speech {
     )]
     pub(crate) speed: Option<Speed>,
     /// Pitch relative to the voice's normal pitch.
-    #[arg(long, value_enum)]
     #[serde(
         default,
         deserialize_with = "control",
@@ -92,7 +86,6 @@ pub struct Speech {
     )]
     pub(crate) pitch: Option<Pitch>,
     /// Optional name of a server-configured delivery profile.
-    #[arg(long, value_parser = voice_name)]
     #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"))]
     #[serde(
         default,
@@ -101,7 +94,6 @@ pub struct Speech {
     )]
     pub profile: Option<String>,
     /// Language for Qwen synthesis, Kokoro voice selection and pronunciation rules, e.g. ja.
-    #[arg(long, value_parser = language_name)]
     #[schemars(
         length(min = 1, max = 64),
         regex(pattern = r"^[A-Za-z]{1,8}(-[A-Za-z0-9]{1,8})*$")
@@ -113,7 +105,6 @@ pub struct Speech {
     )]
     pub language: Option<String>,
     /// Playback volume in percent. 100 uses the original level.
-    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=i64::from(MAX_VOLUME)))]
     #[schemars(range(min = 0, max = 200))]
     #[serde(
         default,
@@ -122,7 +113,6 @@ pub struct Speech {
     )]
     pub volume: Option<u16>,
     /// Scheduling priority. Omit for normal priority.
-    #[arg(long, value_enum)]
     #[serde(
         default,
         deserialize_with = "control",
@@ -130,7 +120,6 @@ pub struct Speech {
     )]
     pub priority: Option<Priority>,
     /// Time after submission at which pending playback expires, in seconds.
-    #[arg(long, value_parser = crate::protocol::duration_seconds)]
     #[schemars(range(min = 1, max = 31536000))]
     #[serde(
         default,
@@ -139,7 +128,6 @@ pub struct Speech {
     )]
     pub expires_in: Option<u64>,
     /// Optional identifier shared by notifications in the same group.
-    #[arg(long, value_parser = voice_name)]
     #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"))]
     #[serde(
         default,
@@ -376,26 +364,6 @@ mod tests {
                 serde_json::from_value::<Speech>(request).is_err(),
                 "{field}"
             );
-        }
-    }
-
-    #[test]
-    fn cli_converts_expiry_units_to_seconds() {
-        use clap::Parser;
-
-        #[derive(Parser)]
-        struct Command {
-            #[command(flatten)]
-            speech: Speech,
-        }
-
-        for (value, seconds) in [("60", 60), ("60s", 60), ("5m", 300), ("1h", 3600)] {
-            let command =
-                Command::try_parse_from(["speak", "--expires-in", value, "Done."]).unwrap();
-            assert_eq!(command.speech.expires_in, Some(seconds));
-        }
-        for value in ["0s", "2d", "1.5h", "200000h", "18446744073709551615h"] {
-            assert!(Command::try_parse_from(["speak", "--expires-in", value, "Done."]).is_err());
         }
     }
 

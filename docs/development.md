@@ -14,6 +14,20 @@ cargo test --locked
 
 The default Rust tests cover speech segmentation, ranking, transcription decoding and file discovery without downloading models.
 
+### Changing the CLI
+
+Define commands in [src/cli](../src/cli/mod.rs). Give each command only the argument groups it uses and destructure them in its handler. Keep historical spellings in [compat.rs](../src/cli/compat.rs). Add a test for each new option's effect and for rejection in unrelated modes.
+
+The pull request workflow runs the tests for both builds. The tests check clap's definitions and compare the complete command tree with the [server](../src/cli/server.txt) and [client](../src/cli/client.txt) inventories. Each line lists a command and its arguments. A pipe separates aliases, `!` marks required arguments and `(hidden)` marks internal entries.
+
+After an intentional change, regenerate the inventories, review the diff and rerun the tests without the update variable.
+
+```sh
+KIRIKA_UPDATE_CLI=1 cargo test --locked --bin kirika cli::tests::command_inventory
+KIRIKA_UPDATE_CLI=1 cargo test --locked --no-default-features --bin kirika cli::tests::command_inventory
+git diff -- src/cli/server.txt src/cli/client.txt
+```
+
 ## Release a new version
 
 Install [cargo-release](https://github.com/crate-ci/cargo-release) once. Kirika uses Git’s SHA-256 object format, which requires [experimental support in git2](https://github.com/rust-lang/git2-rs/blob/main/Cargo.toml). Enable its HTTPS feature as well for thread-safe hashing.
@@ -131,7 +145,7 @@ For real CPU speech, use [Kokoro setup](setup.md#choose-a-model-and-hardware). F
 
 ```sh
 cargo build --release --locked
-./target/release/kirika serve --simulate
+./target/release/kirika serve simulate
 ```
 
 In a second terminal in the project root, check readiness and send a notification.
@@ -139,7 +153,7 @@ In a second terminal in the project root, check readiness and send a notificatio
 ```sh
 ./target/release/kirika status
 ./target/release/kirika voices list
-./target/release/kirika speak --http --voice kirika --emotion elation --event-id demo-1 'All twelve tests passed.'
+./target/release/kirika notify --voice kirika --emotion elation --event-id demo-1 'All twelve tests passed.'
 ```
 
 The simulator offers two sample names, `test` (the default) and `kirika`, without reading any recordings. The server returns a receipt immediately. Your job ID will differ.
@@ -155,10 +169,10 @@ Check the job with `./target/release/kirika status 3e3a2b2d31f1ccd8-1`, replacin
 The silent simulator uses 150 ms of synthesis and 350 ms of playback per job by default. Streaming sends zero-valued samples through the client player. To see HTTP `429`, start the slower simulator below and submit three distinct notifications in quick succession. One plays, one waits and the third is rejected.
 
 ```sh
-./target/release/kirika serve --simulate --queue-capacity 1 --synthesis-ms 500 --playback-ms 3000
+./target/release/kirika serve simulate --queue-capacity 1 --synthesis-ms 500 --playback-ms 3000
 ```
 
-For failure testing, use `serve --simulate --simulate-failure synthesis` to simulate a successful fallback after an inference error, or `serve --simulate --simulate-failure playback` to simulate output failure. Each setting affects every job until shutdown.
+For failure testing, use `serve simulate --simulate-failure synthesis` to simulate a successful fallback after an inference error, or `serve simulate --simulate-failure playback` to simulate output failure. Each setting affects every job until shutdown.
 
 To exercise real inference privately, use a new recording directory under an existing parent.
 

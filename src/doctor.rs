@@ -1,27 +1,18 @@
 //! Read-only diagnostics for the effective HTTP route and the desktop setup.
-use crate::{Cli, Client, process, protocol::Playback, token};
+use crate::{
+    cli::{Doctor, DoctorMode, Route},
+    client::Client,
+    process,
+    protocol::Playback,
+    token,
+};
 use anyhow::{Context, Result, ensure};
+#[cfg(feature = "server")]
 use clap::Args;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::time::timeout;
-
-#[derive(Args)]
-pub struct Options {
-    /// Emit structured check results.
-    #[arg(long)]
-    json: bool,
-    /// Check the HTTP destination and its requested playback route.
-    #[arg(long, alias = "remote", conflicts_with_all = ["local_only", "headless"])]
-    remote_only: bool,
-    /// Check the desktop setup without contacting the HTTP service.
-    #[arg(long, alias = "local")]
-    local_only: bool,
-    /// Skip the desktop sink check when diagnosing a headless server.
-    #[arg(long)]
-    headless: bool,
-}
 
 #[derive(Serialize)]
 struct Check {
@@ -73,36 +64,46 @@ impl Report {
     }
 }
 
-pub async fn run(opts: &Options, cli: &Cli) -> Result<()> {
-    let mut report = Report::default();
-    if !opts.local_only {
-        remote(cli, &mut report).await;
-    }
-    if !opts.remote_only && (cfg!(feature = "server") || opts.local_only || opts.headless) {
+pub async fn run(opts: Doctor) -> Result<()> {
+    let Doctor {
+        mode,
+        remote: http,
         #[cfg(feature = "server")]
-        desktop(
-            |path| crate::Config::load_unvalidated(path, cli),
-            opts.headless,
-            &mut report,
-        )
-        .await;
-        #[cfg(not(feature = "server"))]
-        report.add(
-            "desktop",
-            "failed",
-            "Use the server build to verify the desktop setup",
-        );
-    }
-    report.print(opts.json)
+        local,
+    } = opts;
+    let mut report = Report::default();
+    let json = match mode {
+        Some(DoctorMode::Remote(checks)) => {
+            remote(&checks.route, &mut report).await;
+            checks.json
+        }
+        #[cfg(feature = "server")]
+        Some(DoctorMode::Local { checks, json }) => {
+            desktop(
+                |path| crate::Config::read(path, &checks.inference, false),
+                checks.headless,
+                &mut report,
+            )
+            .await;
+            json
+        }
+        None => {
+            remote(&http.route, &mut report).await;
+            #[cfg(feature = "server")]
+            desktop(
+                |path| crate::Config::read(path, &local.inference, false),
+                local.headless,
+                &mut report,
+            )
+            .await;
+            http.json
+        }
+    };
+    report.print(json)
 }
 
-async fn remote(cli: &Cli, report: &mut Report) {
-    let client = match Client::new(
-        cli.server.as_deref(),
-        cli.port,
-        cli.token_file.as_deref(),
-        cli.playback,
-    ) {
+async fn remote(route: &Route, report: &mut Report) {
+    let client = match route.client() {
         Ok(client) => client,
         Err(error) => {
             report.record("http_target", Err(error));

@@ -42,8 +42,20 @@ For a CLI test, if the service isn’t already running, run `kirika serve` on th
 
 ```sh
 kirika status
-kirika speak --http "Installation completed."
+kirika notify "Installation completed."
 ```
+
+To choose the installation type up front, use `kirika setup local` for desktop speech, `kirika setup headless` for a server without desktop audio or `kirika setup client` for the CLI and MCP adapter. Add `--help` after the mode to see its options. The client-only build supports only the client role. The release installer still uses `--client` to select the client binary.
+
+### Run setup again
+
+Run `kirika setup` from the installed executable, or pass the same `--home DIR` when using a separate build. Setup keeps the installation type, storage, startup mode, import tools and integrations. You can omit `--client`, `--headless` and `--portable` on a repeat run.
+
+A client keeps its saved server, token path and playback destination. If you configured a server with `kirika config` before installing, setup defaults to a client when there is no local speech configuration or explicit local speech option.
+
+For local speech, review the saved model, hardware, languages and voices together. Press Enter to keep them or choose a setting to change. To change other settings, pass the corresponding option, such as `--startup manual` or `--with-import`. Use `--yes` to skip the review and confirmation.
+
+Setup reuses installed weights, current workers and complete voice import tools, including tools installed with `scripts/setup-import.sh`. Missing components, a newer pinned worker release or new language requirements can still require downloads. Setup checks managed files against their installation record and leaves independently installed tools under your control.
 
 ### Shell completions
 
@@ -85,7 +97,7 @@ kirika setup --model-family auto --backend auto --device auto --yes
 - **GPU** requires a physical GPU. `gpu` tries CUDA and then Vulkan. Use `cuda` or `vulkan` to require one API. See [device selection](#choose-the-gpu) for multiple cards.
 - **Automatic** picks the model during setup. At runtime `--backend auto` uses the GPU for Higgs and the CPU for Kokoro and Qwen unless a GPU device is selected. A startup failure never triggers a second model download. CPU and GPU are separate modes without partial offloading.
 - **Switching** retains previous settings for omitted choices, including the model on older Higgs installations. Specify both flags to change both. Setup keeps previously downloaded models and Higgs recordings. For an external GGUF pass `--model /path/to/file.gguf` when switching back. Recent audio.cpp GGUFs identify their family. For ambiguous files supply `--model-family` as well.
-- **Verification** is available through `kirika paths --json`, `kirika doctor --local-only` and, while serving, `kirika status`. Live status includes `model_family`, `requested_backend`, `backend`, `device` and `default_voice`. Model selection lives on the server. HTTP and MCP clients use its active model.
+- **Verification** is available through `kirika paths --json`, `kirika doctor local` and, while serving, `kirika status`. Live status includes `model_family`, `requested_backend`, `backend`, `device` and `default_voice`. Model selection lives on the server. HTTP and MCP clients use its active model.
 
 ## Choose speech languages
 
@@ -105,10 +117,10 @@ To **add Japanese** to an existing installation, run `kirika setup --add-languag
 Kokoro chooses one voice per request. Kana identifies Japanese. For Han characters alone, Kirika favors Mandarin unless Japanese is the default or Japanese is selected without Mandarin. For Latin text, Kirika chooses among configured languages and falls back to the default for uncertain results. Use `--language` to resolve ambiguity. A voice supplied directly or through a profile takes precedence. After setup, start the server again to try these examples.
 
 ```sh
-kirika speak --http 'All tests passed.'
-kirika speak --http 'テストが完了しました。'
-kirika speak --http --language ja '先生'
-kirika speak --http --voice jm_kumo 'おはようございます。'
+kirika notify 'All tests passed.'
+kirika notify 'テストが完了しました。'
+kirika notify --language ja '先生'
+kirika notify --voice jm_kumo 'おはようございます。'
 ```
 
 ## Choose the GPU
@@ -129,7 +141,7 @@ Setup excludes shared system memory from its dedicated VRAM estimate. With `--ba
 
 Use `--device` with a unique description substring, worker device name or PCI address. Prefer a PCI address such as `0000:01:00.0` to identify the same card across workers with different indexes. Multiple matching devices cause an error. Use `--device auto` to clear a selector. Selecting CPU also clears a saved GPU selector. You cannot specify CPU with a GPU device.
 
-`setup` and `init` save inference settings. Backend options on `serve`, standalone `speak` or `bench` apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed. To register both workers and enable automatic selection on an existing installation, run
+`setup`, `init` and `voices default` save inference settings. Backend options on `serve`, standalone `speak`, `bench` or local `doctor` checks apply to that invocation. A previous `backend = "vulkan"` stays in effect until explicitly changed. To register both workers and enable automatic selection on an existing installation, run
 
 ```sh
 kirika init --backend auto \
@@ -148,8 +160,8 @@ kirika setup --models-dir /mnt/data/AI/models
 kirika setup --model /mnt/data/AI/models/higgs-audio-v3-tts-4b-q8_0.gguf
 kirika setup --home /mnt/data/kirika-app --models-dir /mnt/data/AI/models
 kirika setup --home /mnt/data/kirika-app --portable
-kirika setup --client --server desktop:8765 --token-file "$HOME/desktop.token" --yes
-kirika setup --headless --backend vulkan --yes
+kirika setup client --server desktop:8765 --token-file "$HOME/desktop.token" --yes
+kirika setup headless --backend vulkan --yes
 ```
 
 Use `--yes` to accept setup defaults and required downloads without prompts. Opt in to `--with-import` for [recording analysis](voices.md#import-recordings), `--systemd` for startup at login, and `--codex` or `--claude` for [MCP registration and the kirika-mcp skill](agents.md). The installer leaves existing unrelated executables, shortcuts and registrations in place. Install missing system packages separately.
@@ -181,14 +193,14 @@ The corresponding XDG variables are `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CAC
 ## Diagnose setup and voice references
 
 ```sh
-kirika doctor --remote-only --json
-kirika doctor --local-only
-kirika doctor --local-only --headless
+kirika doctor remote --json
+kirika doctor local
+kirika doctor local --headless
 kirika voices inspect assistant --json
 kirika voices preview assistant --emotion happy
 ```
 
-`doctor` checks the effective server address, credentials and playback readiness. The desktop build also checks local model, worker, voice library and audio setup. Use `--local-only` to check a desktop without a running service, `--headless` to skip the desktop sink check, or `--remote-only` to check the client route. Diagnostic failures produce a nonzero exit status.
+`doctor` checks the effective server address, credentials and playback readiness. The desktop build also checks local model, worker, voice library and audio setup. Use `doctor local` to check a desktop without a running service, `doctor local --headless` to skip the desktop sink check, or `doctor remote` to check the client route. Diagnostic failures produce a nonzero exit status.
 
 `voices inspect` is a local desktop command. Omit the voice name to inspect the default. Its JSON includes reference details, transcripts and import metadata, which can contain private paths or speech. `voices preview` plays an installed recording through PipeWire without synthesizing speech. Add `--emotion happy` or another installed expressive reference to preview that recording.
 
@@ -202,7 +214,7 @@ Choose a mode in the setup wizard or use `kirika setup --startup MODE`. Setup ke
 | `login` | Install and enable the systemd user unit. Equivalent to `--systemd`. |
 | `manual` | Start `kirika serve` yourself. MCP only connects to an existing server. |
 
-CLI commands such as `kirika status` and `kirika speak --http` require a running service in all modes. Before changing modes or updating a model, run `kirika shutdown` for an on-demand service or press Ctrl+C in a foreground server. Switching away from login mode through setup disables and removes Kirika’s managed user unit.
+CLI commands such as `kirika status` and `kirika notify` require a running service in all modes. Before changing modes or updating a model, run `kirika shutdown` for an on-demand service or press Ctrl+C in a foreground server. Switching away from login mode through setup disables and removes Kirika’s managed user unit.
 
 ## Optional systemd startup
 

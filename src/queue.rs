@@ -891,13 +891,13 @@ pub enum Stage {
 #[derive(Args, Clone, Copy)]
 pub struct Simulation {
     /// Simulated latency before a notification is ready for playback.
-    #[arg(long, requires="simulate", default_value_t = 150, value_parser = clap::value_parser!(u64).range(1..=60000))]
+    #[arg(long, default_value_t = 150, value_parser = clap::value_parser!(u64).range(1..=60000))]
     pub synthesis_ms: u64,
     /// Simulated time to drain one message or error announcement.
-    #[arg(long, requires="simulate", default_value_t = 350, value_parser = clap::value_parser!(u64).range(1..=60000))]
+    #[arg(long, default_value_t = 350, value_parser = clap::value_parser!(u64).range(1..=60000))]
     pub playback_ms: u64,
     /// Inject an error in this stage for each notification.
-    #[arg(long, value_enum, requires = "simulate")]
+    #[arg(long, value_enum)]
     pub simulate_failure: Option<Stage>,
 }
 

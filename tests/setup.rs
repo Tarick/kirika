@@ -36,6 +36,56 @@ fn ok(cmd: &mut Command) -> Result<Output> {
 }
 
 #[test]
+fn setup_reuses_the_installed_client_and_merges_only_explicit_changes() -> Result<()> {
+    let temp = tempdir()?;
+    let root = temp.path();
+    ok(&mut run(
+        root,
+        BIN,
+        &[
+            "config",
+            "--home",
+            "app",
+            "--server",
+            "desktop:9000",
+            "--token-file",
+            "private.token",
+            "--playback",
+            "client",
+        ],
+    ))?;
+    let exe = root.join("app/bin/kirika");
+    let settings = root.join("app/config/client.json");
+    let before = fs::read(&settings)?;
+    ok(&mut run(
+        root,
+        BIN,
+        &["setup", "--yes", "--home", "app", "--portable"],
+    ))?;
+    assert_eq!(fs::read(&settings)?, before);
+    let output = ok(&mut run(root, &exe, &["setup", "--yes"]))?;
+    assert!(!String::from_utf8(output.stderr)?.contains("Connect with kirika config"));
+    assert_eq!(fs::read(&settings)?, before);
+    ok(&mut run(
+        root,
+        &exe,
+        &["setup", "client", "--yes", "--playback", "both"],
+    ))?;
+    let after: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    assert_eq!(after["server"], "desktop:9000");
+    assert_eq!(
+        after["token_file"],
+        root.join("private.token").to_str().unwrap()
+    );
+    assert_eq!(after["playback"], "both");
+    assert!(!root.join(".local").exists());
+    assert!(!root.join("app/engines").exists());
+    let invalid = run(root, &exe, &["setup", "--yes", "--engine", "worker"]).output()?;
+    assert!(!invalid.status.success());
+    Ok(())
+}
+
+#[test]
 fn portable_client_round_trip_and_relocation() -> Result<()> {
     let t = tempdir()?;
     let root = t.path();

@@ -20,7 +20,7 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn select(choice: Option<PathBuf>) -> Result<()> {
+pub fn resolve(choice: Option<PathBuf>) -> Result<Option<PathBuf>> {
     let exe = env::current_exe()?;
     // current_exe resolves the optional ~/.local/bin shortcut on Linux.
     let adjacent = exe
@@ -32,10 +32,13 @@ pub fn select(choice: Option<PathBuf>) -> Result<()> {
                     || p.join("bin/.kirika-home").symlink_metadata().is_ok())
         })
         .map(Path::to_owned);
-    if let Some(path) = choice
+    Ok(choice
         .or_else(|| env::var_os("KIRIKA_HOME").map(PathBuf::from))
-        .or(adjacent)
-    {
+        .or(adjacent))
+}
+
+pub fn select(choice: Option<PathBuf>) -> Result<()> {
+    if let Some(path) = choice {
         HOME.set(absolute(&path)?).expect("select home once");
     }
     Ok(())

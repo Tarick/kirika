@@ -173,7 +173,10 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
         copies.len(),
         target.display()
     );
-    ensure!(o.yes || confirm("Proceed with migration?")?, "cancelled");
+    ensure!(
+        o.common.yes || confirm("Proceed with migration?")?,
+        "cancelled"
+    );
     let service = old.files.values().any(|e| e.kind == Kind::Service);
     let agents = old.integrations.clone();
     let (mut restart, worker) = pause_and_lock(&old)?;
@@ -230,9 +233,15 @@ pub fn relocate(p: &Paths, o: &Options) -> Result<()> {
         integrations::install(
             &mut new,
             &Options {
-                systemd: service,
-                codex: agents.contains("codex"),
-                claude: agents.contains("claude"),
+                local: crate::cli::setup::Local {
+                    systemd: service,
+                    ..Default::default()
+                },
+                common: Common {
+                    codex: agents.contains("codex"),
+                    claude: agents.contains("claude"),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )?;
@@ -298,7 +307,10 @@ mod tests {
             &p,
             &Options {
                 move_home: Some(dest.clone()),
-                yes: true,
+                common: Common {
+                    yes: true,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         )?;
@@ -328,7 +340,10 @@ mod tests {
         let dest = tmp.path().join("new");
         let options = Options {
             move_home: Some(dest.clone()),
-            yes: true,
+            common: Common {
+                yes: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let err = relocate(&p, &options).unwrap_err();
@@ -371,7 +386,10 @@ mod tests {
         fs::write(dest.join(HIGGS_FILE), b"existing")?;
         let options = Options {
             move_models: Some(dest.clone()),
-            yes: true,
+            common: Common {
+                yes: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let err = relocate(&p, &options).unwrap_err();
@@ -394,7 +412,10 @@ mod tests {
         fs::write(dest.join("other.gguf"), b"unrelated")?;
         let options = Options {
             move_models: Some(dest.clone()),
-            yes: true,
+            common: Common {
+                yes: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         relocate(&p, &options)?;

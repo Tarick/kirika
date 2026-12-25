@@ -15,21 +15,21 @@ If `audio` is `unavailable`, run `wpctl inspect @DEFAULT_AUDIO_SINK@` as the use
 Kokoro [selects a voice by language](setup.md#choose-speech-languages). Qwen3-TTS uses `--language` to guide speech in the selected voice. The examples below use Higgs, which supports mixing languages. For all models, `--language` also selects optional [pronunciation rules](#delivery-profiles-and-pronunciation).
 
 ```sh
-kirika speak --http 'The build finished.'
-kirika speak --http 'Збірку завершено.'
-kirika speak --http 'テストが12件すべて成功しました。'
-kirika speak --http 'API のビルドが完了しました。'
+kirika notify 'The build finished.'
+kirika notify 'Збірку завершено.'
+kirika notify 'テストが12件すべて成功しました。'
+kirika notify 'API のビルドが完了しました。'
 ```
 
-**Use `speak --http` while the service is running.** In the full desktop build, plain [`speak`](#run-standalone-speech) loads its own worker and requires the server to be stopped. Kirika holds a per-user lock to prevent a second worker from competing for memory.
+**Use `notify` while the service is running.** In the full desktop build, plain [`speak`](#run-standalone-speech) loads its own worker and requires the server to be stopped. Kirika holds a per-user lock to prevent a second worker from competing for memory.
 
 The server handles one job at a time and starts playing as soon as the first audio is ready. By default, 16 more jobs can wait. Set the limit with `serve --queue-capacity 32`. Ctrl+C or SIGTERM stops playback and clears pending jobs, history and retry keys.
 
 ## Manage notifications
 
 ```sh
-kirika speak --http --wait 'The release is ready.'
-kirika speak --http --priority urgent --expires-in 60s --group build 'The build needs attention.'
+kirika notify --wait 'The release is ready.'
+kirika notify --priority urgent --expires-in 60s --group build 'The build needs attention.'
 kirika queue
 kirika cancel JOB_ID
 kirika stop
@@ -51,9 +51,9 @@ kirika unmute
 
 Run `kirika voices list` against the running server. In a terminal, Kirika shows the default voice first, groups presets by language and flags unavailable voices. Use `kirika voices list --json` for indented JSON. Piping or redirecting `kirika voices list` without the flag keeps the JSON on one line.
 
-**Kokoro** defaults to `af_heart`. Its JSON includes `languages` (voice IDs to language codes), `language_voices` (configured defaults) and `unavailable` when presets lack resources. Check a single preset locally with `kirika voices inspect jf_alpha --json`. Use `kirika speak --http --voice af_bella "Tests passed."` or `kirika speak --http --voice jf_alpha "テストが完了しました。"`. Stop the service before changing the persisted default with `kirika voices default af_bella`.
+**Kokoro** defaults to `af_heart`. Its JSON includes `languages` (voice IDs to language codes), `language_voices` (configured defaults) and `unavailable` when presets lack resources. Check a single preset locally with `kirika voices inspect jf_alpha --json`. Use `kirika notify --voice af_bella "Tests passed."` or `kirika notify --voice jf_alpha "テストが完了しました。"`. Stop the service before changing the persisted default with `kirika voices default af_bella`.
 
-**Qwen3-TTS Base** uses the [same imported voices as Higgs](voices.md#use-a-reference-with-qwen3-tts). Try `kirika speak --http --voice assistant --language ja 'テストが完了しました。'`. An exported CustomVoice model exposes only its packaged speaker.
+**Qwen3-TTS Base** uses the [same imported voices as Higgs](voices.md#use-a-reference-with-qwen3-tts). Try `kirika notify --voice assistant --language ja 'テストが完了しました。'`. An exported CustomVoice model exposes only its packaged speaker.
 
 Kokoro and Qwen accept volume, pronunciation and queue settings. Kirika rejects emotion, sound effects, style, pitch and speed for these models, including settings inherited from profiles.
 
@@ -66,11 +66,11 @@ Voices
   kirika  test
 ```
 
-Use the names exactly as listed. The same optional settings work with MCP `speak`, HTTP `POST /v1/speak` and the corresponding `speak` flags in both CLI builds. Explicit settings take precedence over [profile settings](#delivery-profiles-and-pronunciation). The server uses its default voice when neither the request nor the profile selects one.
+Use the names exactly as listed. The same optional settings work with MCP `speak`, HTTP `POST /v1/speak` and the corresponding `notify` flags in both CLI builds. Explicit settings take precedence over [profile settings](#delivery-profiles-and-pronunciation). The server uses its default voice when neither the request nor the profile selects one.
 
 ```sh
-kirika speak --http --voice kirika --emotion elation --sfx laughter 'All tests passed!'
-kirika speak --http --voice test --style whispering --speed slow --pitch low 'One more thing.'
+kirika notify --voice kirika --emotion elation --sfx laughter 'All tests passed!'
+kirika notify --voice test --style whispering --speed slow --pitch low 'One more thing.'
 ```
 
 | Field | Accepted values |
@@ -121,7 +121,7 @@ end = "07:00"
 ```
 
 ```sh
-kirika speak --http --profile success --language en --volume 70 'The API build passed.'
+kirika notify --profile success --language en --volume 70 'The API build passed.'
 ```
 
 Profiles can set `voice`, `emotion`, `sfx`, `style`, `speed`, `pitch` and `volume`. The profile-only value `concern` maps to `contemplation`. Volume comes from the request, the profile, the top-level setting or 100, in that order. `kirika queue` and `kirika status` report the configured profile names.
@@ -135,7 +135,7 @@ Pronunciation replacements match whole, case-sensitive tokens, including terms l
 ## Export a WAV without playback
 
 ```sh
-kirika speak --http --output build.wav 'The build passed.'
+kirika notify --output build.wav 'The build passed.'
 ```
 
 Both CLI builds can save a 24 kHz mono WAV from the server without playing it. Use a new filename. Kirika publishes the file only after a successful stream. The export works with a headless or muted server and requires no local PipeWire. An idempotent retry returns the previous job without resending its audio. The CLI reports `audio_not_replayed` and leaves the destination untouched.

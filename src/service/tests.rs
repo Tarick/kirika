@@ -1,5 +1,5 @@
 use super::*;
-use crate::queue::Stage;
+use crate::queue::{Simulation, Stage};
 use axum::body::{Body, to_bytes};
 use std::time::Duration;
 use tokio::{
@@ -631,6 +631,6 @@ fn only_on_demand_servers_default_to_fifteen_minutes_idle() {
         let crate::Action::Serve(options) = cli.command else {
             unreachable!()
         };
-        assert_eq!(options.idle_unload, expected);
+        assert_eq!(options.live.idle_unload, expected);
     }
 }

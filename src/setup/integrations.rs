@@ -122,10 +122,10 @@ fn register(m: &mut Manifest, tool: &str) -> Result<()> {
 }
 
 pub fn set_startup(m: &mut Manifest, o: &Options, restart: &mut Restart) -> Result<()> {
-    if !o.login() && o.startup.is_none() {
+    if !o.login() && o.local.startup.is_none() {
         return Ok(());
     }
-    m.manual_start = o.startup == Some(Startup::Manual);
+    m.manual_start = o.local.startup == Some(Startup::Manual);
     if !o.login()
         && let Some((unit, entry)) = m.files.iter().find(|(_, e)| e.kind == Kind::Service)
     {
@@ -161,8 +161,8 @@ pub(super) fn selected_skills(m: &Manifest, o: &Options) -> Result<Vec<PathBuf>>
     Ok(skill_paths()?
         .into_iter()
         .filter(|(tool, path)| {
-            (*tool == "codex" && o.codex)
-                || (*tool == "claude" && o.claude)
+            (*tool == "codex" && o.common.codex)
+                || (*tool == "claude" && o.common.claude)
                 || m.integrations.contains(*tool)
                 || m.files.get(path).is_some_and(|e| e.kind == Kind::Skill)
         })
@@ -181,10 +181,10 @@ pub fn install(m: &mut Manifest, o: &Options) -> Result<()> {
     if o.login() {
         service(m)?;
     }
-    if o.codex {
+    if o.common.codex {
         register(m, "codex")?;
     }
-    if o.claude {
+    if o.common.claude {
         register(m, "claude")?;
     }
     install_skills(m, o)
@@ -316,7 +316,6 @@ pub fn ready(m: &Manifest) -> Result<()> {
             .env_remove("KIRIKA_HOME")
             .args(["status", "--server", LOCAL_SERVER, "--token-file"])
             .arg(crate::token::default_path(&m.paths.config))
-            .args(["--playback", destination.name()])
             .output()?;
         if let Ok(status) = serde_json::from_slice::<serde_json::Value>(&out.stdout)
             && status["mode"] == "live"
