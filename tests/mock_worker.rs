@@ -1155,6 +1155,28 @@ async fn qwen_reuses_imported_voices_and_limits_custom_voice_to_its_speaker() ->
         catalog["default_voice"] == "second"
             && catalog["voices"] == serde_json::json!(["second", "test"])
     );
+    let mut adapter = mcp::Adapter::launch(
+        configured(root).args(["mcp", "--no-start", "--port", &port]),
+        "2025-11-25",
+    )
+    .await?;
+    let default = adapter
+        .call("voice_capabilities", serde_json::json!({}), false)
+        .await?;
+    assert_eq!(default["voice"], "second");
+    assert_eq!(default["emotion"]["supported"], serde_json::json!([]));
+    let named = adapter
+        .call(
+            "voice_capabilities",
+            serde_json::json!({"voice":"test"}),
+            false,
+        )
+        .await?;
+    assert_eq!(
+        named["emotion"]["supported"],
+        serde_json::json!(["elation", "amusement", "enthusiasm"])
+    );
+    adapter.close().await?;
     for (name, emotion, ok) in [
         ("test", "elation", true),
         ("second", "elation", false),
@@ -1722,9 +1744,17 @@ async fn reconfiguring_after_a_default_switch_does_not_recreate_the_deleted_voic
 #[tokio::test]
 #[ignore = "binds Unix and loopback sockets"]
 async fn routes_builtin_reference_and_trained_voices_in_one_service() -> Result<()> {
+    use serde_json::json;
+
     let tmp = TempDir::new()?;
     let root = tmp.path();
     profile(root)?;
+    let voice = root.join("data/kirika/voices/test");
+    let angry = voice.join("emotions/angry");
+    fs::create_dir_all(&angry)?;
+    for file in ["reference.wav", "reference.txt"] {
+        fs::copy(voice.join(file), angry.join(file))?;
+    }
     let custom = root.join("custom.gguf");
     custom_model(&custom)?;
     let trained = root.join("trained.gguf");
@@ -1793,7 +1823,7 @@ async fn routes_builtin_reference_and_trained_voices_in_one_service() -> Result<
     );
     fs::write(
         root.join("config/kirika/notifications.toml"),
-        "[profiles.success]\nvoice='vivian'\n",
+        "[profiles.success]\nvoice='vivian'\n[profiles.build_failed]\nvoice='ref-test'\nemotion='anger'\n",
     )?;
     let (server, port) = start(root, &[]).await?;
     wait_ready(root, &port).await?;
@@ -1815,6 +1845,59 @@ async fn routes_builtin_reference_and_trained_voices_in_one_service() -> Result<
         !catalog.to_string().contains(root.to_str().unwrap())
             && !catalog.to_string().contains("synthetic test voice")
     );
+    let mut adapter = mcp::Adapter::launch(
+        configured(root).args(["mcp", "--no-start", "--port", &port]),
+        "2025-11-25",
+    )
+    .await?;
+    for (args, name, model, method, count) in [
+        (json!({}), "serena", "custom", Some("instruction"), 21),
+        (json!({"voice":"mamiko"}), "mamiko", "trained", None, 0),
+        (
+            json!({"voice":"ko-af_heart"}),
+            "ko-af_heart",
+            "compact",
+            None,
+            0,
+        ),
+        (json!({"voice":"test"}), "test", "higgs", Some("tag"), 21),
+    ] {
+        let info = adapter.call("voice_capabilities", args, false).await?;
+        assert_eq!(info["voice"], name);
+        assert_eq!(info["model"], model);
+        assert_eq!(info["emotion"]["method"], json!(method));
+        assert_eq!(
+            info["emotion"]["supported"].as_array().unwrap().len(),
+            count
+        );
+        assert_eq!(info["sfx"].as_array().unwrap().is_empty(), model != "higgs");
+    }
+    let info = adapter
+        .call(
+            "voice_capabilities",
+            json!({"profile":"build_failed"}),
+            false,
+        )
+        .await?;
+    assert_eq!(info["voice"], "ref-test");
+    assert_eq!(info["model"], "base");
+    assert_eq!(
+        info["emotion"],
+        json!({"supported":["anger"], "method":"reference"})
+    );
+    assert_eq!(info["profile"]["compatible"], true);
+    assert!(!info.to_string().contains("test:angry"));
+    assert!(!info.to_string().contains(root.to_str().unwrap()));
+    let incompatible = adapter
+        .call(
+            "voice_capabilities",
+            json!({"profile":"build_failed","voice":"mamiko"}),
+            false,
+        )
+        .await?;
+    assert_eq!(incompatible["profile"]["compatible"], false);
+    assert_eq!(incompatible["profile"]["emotion"], "anger");
+    adapter.close().await?;
     let listing = configured(root)
         .args(["voices", "list", "--port", &port, "--plain"])
         .output()
@@ -1841,6 +1924,11 @@ async fn routes_builtin_reference_and_trained_voices_in_one_service() -> Result<
         ),
         (vec!["--voice", "ko-af_heart"], "compact", Some("af_heart")),
         (vec!["--voice", "ref-test"], "base", Some("test")),
+        (
+            vec!["--profile", "build_failed"],
+            "base",
+            Some("test:angry"),
+        ),
         (vec!["--voice", "test"], "higgs", Some("test")),
         (vec![], "custom", Some("serena")),
     ]

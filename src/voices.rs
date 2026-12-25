@@ -160,10 +160,6 @@ impl VoiceList {
             unavailable: BTreeMap::new(),
         }
     }
-    pub fn has_variants(&self, name: &str) -> bool {
-        let prefix = format!("{name}:");
-        self.variants.iter().any(|v| v.starts_with(&prefix))
-    }
 
     // Resolve once per request, before splitting it into synthesis chunks.
     pub fn resolve(&self, speech: &mut Speech) -> Result<(), Failure> {
@@ -188,20 +184,19 @@ impl VoiceList {
         self.validate(speech)
     }
 
-    pub fn validate(&self, speech: &Speech) -> Result<(), Failure> {
-        if speech
-            .voice
-            .as_ref()
-            .is_some_and(|v| !self.voices.contains(v))
-        {
+    pub fn validate_voice(&self, voice: &str) -> Result<(), Failure> {
+        if !self.voices.iter().any(|name| name == voice) {
             return Err(Failure::UnknownVoice);
         }
-        if let Some(reason) = speech
-            .voice
-            .as_deref()
-            .and_then(|v| self.unavailable.get(v))
-        {
+        if let Some(reason) = self.unavailable.get(voice) {
             return Err(*reason);
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self, speech: &Speech) -> Result<(), Failure> {
+        if let Some(voice) = &speech.voice {
+            self.validate_voice(voice)?;
         }
         if matches!(self.adapter, Adapter::QwenBase | Adapter::Packaged { .. })
             && speech
@@ -211,7 +206,8 @@ impl VoiceList {
         {
             return Err(Failure::UnsupportedLanguage);
         }
-        self.validate_controls(speech)
+        let voice = speech.voice.as_deref().unwrap_or(&self.default_voice);
+        self.validate_controls(voice, speech)
     }
 }
 
@@ -560,6 +556,54 @@ mod tests {
             json!(library.list()),
             json!({"voices":["default"],"default_voice":"default"})
         );
+        Ok(())
+    }
+
+    #[test]
+    fn capabilities_match_each_voices_accepted_emotions() -> Result<()> {
+        use crate::speech::Emotion;
+        use clap::ValueEnum;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let default = add(root, "reader")?;
+        let other = add(root, "other")?;
+        add(root, "plain")?;
+        for (dir, label) in [(&default, "angry"), (&other, "happy")] {
+            let variants = dir.join("emotions");
+            fs::create_dir(&variants)?;
+            add(&variants, label)?;
+        }
+        let list = Library::load(&default, root, Family::Qwen)?.list();
+        for (name, expected) in [
+            ("reader", json!(["anger"])),
+            ("other", json!(["elation", "amusement", "enthusiasm"])),
+            ("plain", json!([])),
+        ] {
+            let report = list.capabilities(name, &Speech::default());
+            assert_eq!(report["emotion"]["supported"], expected);
+            assert_eq!(report["emotion"]["method"], "reference");
+            for field in ["sfx", "style", "speed", "pitch"] {
+                assert_eq!(report[field], json!([]));
+            }
+            for emotion in Emotion::value_variants() {
+                let speech = Speech {
+                    text: "Build failed.".into(),
+                    voice: Some(name.into()),
+                    emotion: Some(*emotion),
+                    ..Default::default()
+                };
+                let advertised = report["emotion"]["supported"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(emotion));
+                assert_eq!(
+                    list.validate(&speech).is_ok(),
+                    advertised,
+                    "{name}: {emotion:?}"
+                );
+            }
+        }
         Ok(())
     }
 

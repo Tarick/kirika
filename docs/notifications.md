@@ -57,6 +57,8 @@ Run `kirika voices list` to see [available voices](voices.md#custom-voices). On 
 
 Qwen Base accepts [emotions with matching recordings](voices.md#how-kirika-selects-a-reference), including those inherited from profiles. A missing or unmapped expression returns an unsupported control error. An instruction-capable [packaged Qwen speaker](voices.md#packaged-speakers) can use emotion instructions when enabled. Kokoro and ordinary packaged speakers reject emotion requests. Sound effects, style, pitch and speed require Higgs. Volume, pronunciation and queue settings work across models.
 
+Check [`voice_capabilities` in MCP](agents.md#ask-for-an-emotion) or [`GET /v1/voices/capabilities`](http.md#check-voice-capabilities) for the exact control values accepted by a voice before sending a notification.
+
 **Higgs** starts with `test`. After [adding a second voice](voices.md#add-a-named-voice), you might see this in the terminal.
 
 ```text

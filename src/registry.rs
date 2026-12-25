@@ -165,17 +165,11 @@ impl Entry {
             Adapter::Packaged { .. } if trained => "trained",
             _ => "builtin",
         };
-        let controls = match self.list.adapter {
-            Adapter::Higgs => &["emotion", "sfx", "style", "pitch", "speed"][..],
-            Adapter::Packaged { instructions: true } => &["emotion"],
-            Adapter::QwenBase if self.list.has_variants(name) => &["emotion"],
-            _ => &[],
-        };
         Detail {
             model: self.id.clone(),
             family: self.cfg.model_family,
             source,
-            controls,
+            controls: self.list.controls(name),
             index,
             native: name.to_owned(),
         }
@@ -219,6 +213,25 @@ impl Registry {
         } else {
             serde_json::json!(self.list)
         }
+    }
+
+    pub fn voice_capabilities(&self, defaults: &Speech) -> Result<serde_json::Value, Failure> {
+        let public = defaults
+            .voice
+            .as_deref()
+            .unwrap_or(&self.list.default_voice);
+        self.list.validate_voice(public)?;
+        // Reference keys use native names. Keep them private even for aliased voices.
+        let (model, list, native) = if self.models.is_empty() {
+            ("simulated", &self.list, public)
+        } else {
+            let (entry, native) = self.lookup(public).map_err(|_| Failure::UnknownVoice)?;
+            (entry.id.as_str(), &entry.list, native)
+        };
+        let mut result = list.capabilities(native, defaults);
+        result["voice"] = public.into();
+        result["model"] = model.into();
+        Ok(result)
     }
 
     pub fn simulated(list: VoiceList) -> Self {

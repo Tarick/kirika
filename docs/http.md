@@ -33,6 +33,7 @@ job_id=$(printf '%s\n' "$receipt" | jq -er '.id') &&
 | `GET /health` | The HTTP process is responding and identifies its mode. |
 | `GET /ready` | Returns `200` when ready and `503` during warm-up or an outage. Check `model`, `voice`, `fallback_cache` and `audio` for the cause. Live mode includes the default model ID and family, registered model count, resident model limit, device and backend. |
 | `GET /v1/voices` | Returns `voices` and `default_voice`. With multiple registered models, `details` maps each public name to its model ID, family, source and supported expressive controls. Requests still select only a `voice`. No recordings, paths or transcripts are sent. |
+| `GET /v1/voices/capabilities` | [Check accepted delivery values](#check-voice-capabilities) for one voice, optionally with a delivery profile. |
 | `POST /v1/speak` | `202` confirms queue admission. Send nonempty plain `text` and any [optional speech settings](notifications.md#voices-and-delivery). The entire JSON body is limited to 16 KiB. |
 | `POST /v1/speak/stream` | Send the same JSON to stream raw PCM. Set `X-Kirika-Playback: both` to include server playback. The default for this endpoint is `client`. |
 | `POST /v1/jobs/{id}/playback` | Confirm client playback for a stream requested with `X-Kirika-Ack: 1`. Returns the final job. |
@@ -44,6 +45,32 @@ job_id=$(printf '%s\n' "$receipt" | jq -er '.id') &&
 | `POST /v1/warmup` | Requests a model load and returns `202`. Poll `/ready` for `model: ready` or `simulated`. |
 
 A successful job moves through `queued` → `synthesizing` → `playing` → `played`. Check the same job ID again if playback is still in progress. In live mode, `played` means the PipeWire player finished draining the audio. A failed job ends in `failed` even when its error announcement played successfully. Terminal states also include `streamed`, `cancelled` and `expired`. The optional `diagnostic` gives a stable reason, such as `superseded`, `server_playback_failed` or `confirmation_timeout`.
+
+## Check voice capabilities
+
+Use the authenticated helper above to check the default voice, a named voice or a profile before sending speech.
+
+```sh
+kirika_http "$kirika_url/v1/voices/capabilities" | jq .
+kirika_http "$kirika_url/v1/voices/capabilities?voice=reader" | jq .emotion
+kirika_http "$kirika_url/v1/voices/capabilities?profile=success&voice=reader" | jq .profile
+```
+
+The explicit `voice` takes precedence over the profile voice, then the server default. The lookup uses the catalog loaded at startup. It does not inspect message text or predict Kokoro's language selection. A Qwen Base voice with only an angry recording in addition to its base might return
+
+```json
+{
+  "voice": "reader", "model": "qwen3-tts",
+  "emotion": {"method": "reference", "supported": ["anger"]},
+  "sfx": [], "style": [], "pitch": [], "speed": []
+}
+```
+
+Use the exact names in `emotion.supported` and the other arrays. Empty arrays mean no values are accepted. The method describes how Kirika requests expression (`tag`, `reference`, `instruction` or `null` for models without emotion control). The simulator accepts Higgs controls. Actual expressiveness varies with the model, voice and text.
+
+With `profile`, the response also includes a `profile` object with its name, inherited expressive settings, effective volume and `compatible`. A false value means the selected voice rejects one or more inherited settings before any explicit control overrides. This check only covers delivery controls.
+
+Invalid or duplicate parameters return `400`. An unknown profile, unknown voice or unavailable voice returns `422`. Capability requests never create a job or play an error.
 
 ## Stream audio over HTTP
 

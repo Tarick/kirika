@@ -9,14 +9,17 @@ use crate::{
         valid_event_id,
     },
     queue::{Failure, Pipeline, Queue, Rejected},
-    speech::Speech,
+    speech::{Speech, VoiceSelection},
     token, validate_text,
 };
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Request, State, rejection::BytesRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query, Request, State,
+        rejection::{BytesRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -121,6 +124,7 @@ fn router(queue: Queue, secret: String) -> Router {
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/v1/voices", get(voices))
+        .route("/v1/voices/capabilities", get(voice_capabilities))
         .route("/v1/queue", get(snapshot))
         .route("/v1/jobs/{id}/cancel", post(cancel))
         .route("/v1/stop", post(stop))
@@ -278,6 +282,31 @@ async fn confirm(
 
 async fn voices(State(queue): State<Queue>) -> Json<Value> {
     Json(queue.catalog.voice_catalog())
+}
+
+async fn voice_capabilities(
+    State(queue): State<Queue>,
+    query: Result<Query<VoiceSelection>, QueryRejection>,
+) -> Response {
+    let Ok(Query(VoiceSelection { voice, profile })) = query else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let mut defaults = Speech {
+        voice,
+        profile,
+        ..Default::default()
+    };
+    if queue.delivery.apply_profile(&mut defaults).is_err() {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "unknown_profile");
+    }
+    match queue.catalog.voice_capabilities(&defaults) {
+        Ok(capabilities) => Json(capabilities).into_response(),
+        Err(reason) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error":reason, "message":reason.detail()})),
+        )
+            .into_response(),
+    }
 }
 
 fn parse(body: &[u8], voices: &[String]) -> Result<Speech, Failure> {

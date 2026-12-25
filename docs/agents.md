@@ -55,6 +55,7 @@ After **15 minutes without work** the service releases the model. HTTP stays ava
 | Tool | Example arguments | Result |
 | --- | --- | --- |
 | `list_voices` | `{}` | Lists the server’s `voices` and `default_voice` without playing audio. |
+| `voice_capabilities` | `{"voice":"reader"}` | Lists accepted delivery values for a voice. Both `voice` and `profile` are optional. Use `{}` for the server default. |
 | `speak` | `{"text":"The build finished.","event_id":"build-43"}` | Only `text` is required. Returns a receipt. The optional `event_id` follows the [retry rules](http.md#retry-a-notification-safely). |
 | `speech_status` | `{"id":"3e3a2b2d31f1ccd8-1"}` | Looks up the job using the server-assigned ID. |
 | `speech_queue` | `{}` | Lists active and pending jobs, profiles and silence settings. |
@@ -68,6 +69,27 @@ Example `speak` arguments for a Higgs server with a voice named `kirika`
 ```json
 {"voice":"kirika","emotion":"elation","sfx":"laughter","text":"All twelve tests passed!","event_id":"build-44-passed"}
 ```
+
+## Ask for an emotion
+
+Try “If the build fails, announce it angrily using the reader voice.” The agent checks `voice_capabilities` with `{"voice":"reader"}` before speaking. If `emotion.supported` includes `anger`, it can send
+
+```json
+{"voice":"reader","emotion":"anger","text":"The build failed.","event_id":"build-45-failed"}
+```
+
+These are the public names accepted by `speak`. Kirika selects the matching [recording or model instruction](voices.md#how-kirika-selects-a-reference). If the tone is unavailable, the bundled skill keeps the voice and uses normal delivery unless you required that tone. You can explicitly allow an alternative.
+
+For recurring events, configure a [delivery profile](notifications.md#delivery-profiles-and-pronunciation) in `notifications.toml` on the server, then restart it. This example assumes `reader` supports `anger`.
+
+```toml
+[profiles.build_failed]
+voice = "reader"
+emotion = "anger"
+volume = 25
+```
+
+Ask the agent to use `build_failed` when a build fails. The agent checks `voice_capabilities` with `{"profile":"build_failed"}` and any voice override. A false `profile.compatible` means the inherited settings would fail. Omitting an emotion still inherits the profile's emotion. [Capability lookups](http.md#check-voice-capabilities) are silent, while an unsupported `speak` request can queue a spoken error.
 
 ## Troubleshooting
 

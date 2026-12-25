@@ -6,7 +6,7 @@ use crate::{
         ACK_HEADER, DEFAULT_PORT, DRAIN_TIMEOUT, IDEMPOTENCY_KEY, JOB_HEADER, PCM_ARGS, PCM_TYPE,
         PLAYBACK_HEADER, Playback, valid_event_id, valid_job_id,
     },
-    speech::Speech,
+    speech::{Speech, VoiceSelection},
     token, xdg,
 };
 use anyhow::{Context, Result, ensure};
@@ -40,6 +40,7 @@ pub enum RequestKind {
     Warmup,
     Status(Option<String>),
     Voices,
+    VoiceCapabilities(VoiceSelection),
 }
 
 // Validate the raw authority before URL normalization. No userinfo, path,
@@ -242,6 +243,7 @@ impl Client {
             _ => None,
         };
         let warm = matches!(command, RequestKind::Warmup);
+        let capabilities = matches!(command, RequestKind::VoiceCapabilities(_));
         let wait = matches!(command, RequestKind::Notify { wait: true, .. });
         let playback = if export.is_some() {
             Playback::File
@@ -293,6 +295,10 @@ impl Client {
             RequestKind::Unmute => self.http.post(self.base.join("v1/unmute")?),
             RequestKind::Warmup => self.http.post(self.base.join("v1/warmup")?),
             RequestKind::Voices => self.http.get(self.base.join("v1/voices")?),
+            RequestKind::VoiceCapabilities(selection) => self
+                .http
+                .get(self.base.join("v1/voices/capabilities")?)
+                .query(&selection),
             RequestKind::Status(None) => self.http.get(self.base.join("ready")?),
             RequestKind::Status(Some(id)) => {
                 ensure!(valid_job_id(&id), "invalid job ID");
@@ -305,6 +311,12 @@ impl Client {
             .await
             .with_context(|| format!("contact Kirika at {}", self.base))?;
         let status = response.status();
+        if capabilities && status == StatusCode::NOT_FOUND {
+            return Ok((
+                status,
+                json!({"error":"capabilities_unavailable","message":"Update the Kirika server to query voice capabilities."}),
+            ));
+        }
         if streaming {
             if response
                 .headers()

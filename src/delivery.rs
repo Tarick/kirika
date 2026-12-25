@@ -163,6 +163,19 @@ impl Delivery {
     }
 
     pub fn apply(&self, speech: &mut Speech) -> Result<()> {
+        self.apply_profile(speech)?;
+        let language = speech
+            .language
+            .as_ref()
+            .and_then(|lang| self.languages.get(&lang.to_ascii_lowercase()));
+        if let Some(text) = self.pronunciation.replace(&speech.text, language)? {
+            validate_text(&text).context("invalid text after pronunciation substitution")?;
+            speech.text = text;
+        }
+        Ok(())
+    }
+
+    pub fn apply_profile(&self, speech: &mut Speech) -> Result<()> {
         let profile = speech
             .profile
             .as_ref()
@@ -172,15 +185,6 @@ impl Delivery {
                     .with_context(|| format!("unknown delivery profile {name:?}"))
             })
             .transpose()?;
-
-        let language = speech
-            .language
-            .as_ref()
-            .and_then(|lang| self.languages.get(&lang.to_ascii_lowercase()));
-        if let Some(text) = self.pronunciation.replace(&speech.text, language)? {
-            validate_text(&text).context("invalid text after pronunciation substitution")?;
-            speech.text = text;
-        }
 
         if let Some(profile) = profile {
             if speech.voice.is_none() {

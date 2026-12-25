@@ -2,7 +2,7 @@
 use crate::{
     client::{Client, RequestKind},
     protocol::{valid_event_id, valid_job_id},
-    speech::Speech,
+    speech::{Speech, VoiceSelection},
 };
 use anyhow::Result;
 use rmcp::{
@@ -60,8 +60,9 @@ fn failure(code: &str, message: &str) -> CallToolResult {
 
 #[tool_router]
 impl Adapter {
-    /// Speak only when the user explicitly requests a voice notification. Use speech_status
-    /// with the returned id to check playback. Use a fresh event_id for each new event.
+    /// Speak only when the user explicitly requests a voice notification. Check voice_capabilities
+    /// before using expressive controls or profiles. Use speech_status with the returned id
+    /// to check playback. Use a fresh event_id for each new event.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = false,
@@ -90,6 +91,17 @@ impl Adapter {
     #[tool(annotations(read_only_hint = true, open_world_hint = false))]
     async fn list_voices(&self, Parameters(_): Parameters<ListVoices>) -> CallToolResult {
         self.forward(RequestKind::Voices).await
+    }
+
+    /// Get exact speak values for one voice, including emotion.supported, sfx, style, pitch
+    /// and speed. Check profile.compatible when using a profile. No speech is queued.
+    #[tool(annotations(read_only_hint = true, open_world_hint = false))]
+    async fn voice_capabilities(
+        &self,
+        Parameters(selection): Parameters<VoiceSelection>,
+    ) -> CallToolResult {
+        self.forward(RequestKind::VoiceCapabilities(selection))
+            .await
     }
 
     /// Inspect pending and active notifications, mute status, profiles and estimated wait without message text.

@@ -190,7 +190,13 @@ async fn concurrent_retries_use_one_slot_even_at_capacity() {
 #[tokio::test]
 async fn silent_rejections_cannot_fill_the_queue() {
     let (app, _worker) = setup(1, None);
-    for uri in ["/health", "/ready", "/v1/jobs/1", "/v1/voices"] {
+    for uri in [
+        "/health",
+        "/ready",
+        "/v1/jobs/1",
+        "/v1/voices",
+        "/v1/voices/capabilities",
+    ] {
         send(&app, Request::get(uri).body(Body::empty()).unwrap(), 401).await;
     }
     let mut missing = post_request("{", None);
@@ -213,6 +219,47 @@ async fn silent_rejections_cannot_fill_the_queue() {
     send(&app, post_request(JA, Some("bad key")), 400).await;
     send(&app, post_request(EN, None), 202).await;
     get_json(&app, "/v1/jobs/absent", 404).await;
+}
+
+#[tokio::test]
+async fn capability_lookups_validate_names_without_queuing_speech_or_errors() {
+    let (app, _worker) = setup(1, None);
+    let path = "/v1/voices/capabilities";
+    let default = get_json(&app, path, 200).await;
+    assert_eq!(default["model"], "simulated");
+    assert_eq!(default["voice"], "test");
+    assert!(default.get("profile").is_none());
+    assert_eq!(
+        default["emotion"]["supported"].as_array().unwrap().len(),
+        21
+    );
+    assert_eq!(
+        default["speed"],
+        json!(["very_slow", "slow", "fast", "very_fast"])
+    );
+    assert_eq!(default["sfx"].as_array().unwrap().len(), 9);
+    assert_eq!(default["pitch"], json!(["low", "high"]));
+    assert_eq!(
+        default["style"],
+        json!(["singing", "shouting", "whispering"])
+    );
+    let named = get_json(&app, &format!("{path}?voice=kirika"), 200).await;
+    assert_eq!(named["voice"], "kirika");
+    for (query, status, error) in [
+        ("voice=missing", 422, "unknown_voice"),
+        ("profile=missing", 422, "unknown_profile"),
+        ("voice=test&profile=missing", 422, "unknown_profile"),
+        ("voice=..%2Fprivate", 400, "invalid_request"),
+        ("profile=", 400, "invalid_request"),
+        ("voice=test&voice=kirika", 400, "invalid_request"),
+        ("text=private", 400, "invalid_request"),
+    ] {
+        let reply = get_json(&app, &format!("{path}?{query}"), status).await;
+        assert_eq!(reply["error"], error);
+        assert!(reply.get("id").is_none());
+        assert!(!reply.to_string().contains("private"));
+    }
+    send(&app, post_request(EN, None), 202).await;
 }
 
 #[tokio::test]

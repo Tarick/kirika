@@ -39,6 +39,27 @@ pub(crate) fn language_name(name: &str) -> Result<String, &'static str> {
 
 #[derive(Clone, Debug, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct VoiceSelection {
+    /// Public name from list_voices. Overrides the profile's voice.
+    #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"))]
+    #[serde(
+        default,
+        deserialize_with = "voice",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub voice: Option<String>,
+    /// Delivery profile to check. Omit both fields for the server default.
+    #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"))]
+    #[serde(
+        default,
+        deserialize_with = "voice",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub profile: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Speech {
     /// Short plain text in the language you want spoken. Omit secrets, raw logs and model tags.
     pub text: String,
@@ -50,7 +71,8 @@ pub struct Speech {
         skip_serializing_if = "Option::is_none"
     )]
     pub voice: Option<String>,
-    /// Emotional tone. Omit for the voice's usual delivery.
+    /// Choose from voice_capabilities.emotion.supported, e.g. anger for angry.
+    /// Omit to inherit the profile or use the voice's usual delivery.
     #[serde(
         default,
         deserialize_with = "control",
@@ -254,10 +276,10 @@ pub(crate) enum Pitch {
 }
 
 #[cfg(feature = "server")]
-impl Speech {
+impl Emotion {
     /// The reference classifier has coarser labels than the Higgs prompt.
-    pub fn reference_emotion(&self) -> Option<&'static str> {
-        match self.emotion? {
+    pub fn reference(self) -> Option<&'static str> {
+        match self {
             Emotion::Elation | Emotion::Enthusiasm | Emotion::Amusement => Some("happy"),
             Emotion::Anger => Some("angry"),
             Emotion::Sadness => Some("sad"),
@@ -267,7 +289,10 @@ impl Speech {
             _ => None,
         }
     }
+}
 
+#[cfg(feature = "server")]
+impl Speech {
     /// Render only after validating and splitting plain text. Each worker call
     /// needs its own delivery tags, but the sound belongs to the whole job.
     pub fn prompt(&self, part: &str, first: bool) -> String {

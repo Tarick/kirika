@@ -36,7 +36,7 @@ tokio = { version = "1", features = ["macros", "rt", "time", "signal", "io-util"
 toml = "0.9"
 
 # Desktop service, local speech and benchmarks.
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
 base64 = { version = "0.22", optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 kaldi-fbank = { version = "0.3", optional = true }

@@ -49,7 +49,17 @@ async fn discovery_and_errors_need_no_service_or_worker() -> Result<()> {
         let mut adapter = Adapter::connect(tmp.path(), "8765", "2025-11-25").await?;
         let list = adapter.rpc("tools/list", json!({})).await?;
         let tools = list["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
+        let caps = tools
+            .iter()
+            .find(|t| t["name"] == "voice_capabilities")
+            .unwrap();
+        assert_eq!(caps["annotations"]["readOnlyHint"], true);
+        let input = &caps["inputSchema"];
+        assert!(input["properties"]["voice"].is_object());
+        assert!(input["properties"]["profile"].is_object());
+        assert!(input.get("required").is_none());
+        assert_eq!(input["additionalProperties"], false);
         let voices = tools.iter().find(|t| t["name"] == "list_voices").unwrap();
         assert_eq!(voices["annotations"]["readOnlyHint"], true);
         assert_eq!(voices["inputSchema"]["type"], "object");
@@ -80,6 +90,9 @@ async fn discovery_and_errors_need_no_service_or_worker() -> Result<()> {
             ("speak", json!({"text":"x","voice":"../other"})),
             ("speak", json!({"text":"x","style":"<|style:singing|>"})),
             ("list_voices", json!({"server":"unused"})),
+            ("voice_capabilities", json!({"voice":"../private"})),
+            ("voice_capabilities", json!({"profile":"bad profile"})),
+            ("voice_capabilities", json!({"text":"private"})),
         ] {
             let invalid = adapter
                 .rpc("tools/call", json!({"name":name,"arguments":args}))
@@ -155,6 +168,20 @@ async fn remote_cli_and_adapter_share_the_desktop_queue() -> Result<()> {
             voices,
             json!({"default_voice":"test","voices":["kirika","test"]})
         );
+        let caps = adapter.call("voice_capabilities", json!({}), false).await?;
+        assert_eq!(caps["voice"], voices["default_voice"]);
+        assert!(
+            caps["emotion"]["supported"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("anger"))
+        );
+        let missing = adapter
+            .call("voice_capabilities", json!({"voice":"absent"}), true)
+            .await?;
+        assert_eq!(missing["error"], "unknown_voice");
+        assert_eq!(missing["http_status"], 422);
+        assert!(missing.get("id").is_none());
         let listed = kirika(&config)
             .env("KIRIKA_SERVER", &remote)
             .env("KIRIKA_TOKEN_FILE", &token)
@@ -572,6 +599,22 @@ async fn exercise_controls() -> Result<()> {
     let (server, port) =
         listen(simulator(root).args(["--synthesis-ms", "10", "--playback-ms", "1000"])).await?;
     let mut adapter = Adapter::connect(root, &port, "2025-11-25").await?;
+    let caps = adapter
+        .call("voice_capabilities", json!({"profile":"success"}), false)
+        .await?;
+    assert_eq!(caps["voice"], "kirika");
+    assert_eq!(caps["profile"]["emotion"], "elation");
+    assert_eq!(caps["profile"]["volume"], 65);
+    assert_eq!(caps["profile"]["compatible"], true);
+    let overridden = adapter
+        .call(
+            "voice_capabilities",
+            json!({"profile":"success","voice":"test"}),
+            false,
+        )
+        .await?;
+    assert_eq!(overridden["voice"], "test");
+    assert_eq!(overridden["profile"]["emotion"], "elation");
     let doctor = cli(root, &port, &["doctor", "remote", "--json"]).await?;
     assert_eq!(doctor["ok"], true);
     for flag in ["--plain", "--json"] {
