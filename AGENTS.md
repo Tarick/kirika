@@ -20,6 +20,7 @@ Use four-space indentation, `snake_case` for modules and functions, and `UpperCa
 
 This project must be Python free - Python scripts can be generated for the preliminary testing of some concept, but in the end no Python script must reside in the repository.
 
+This project should not be compatible with previous versions unless specified to be compatible. Do not write adaptors for legacy code or configuration.
 
 ## Testing
 
